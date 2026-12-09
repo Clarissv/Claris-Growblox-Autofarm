@@ -7876,4 +7876,438 @@ do
         assert(not app.syncingUI and not app.job)
     end)
 end
+
+do
+    local function recycleFixture(dl, wl, existing)
+        local f = existing or fixture()
+        f.app.job, f.app.jobToken = nil, nil
+        f.app.runtime.items[242] = {name = "World Lock"}
+        f.app.runtime.items[1796] = {name = "Diamond Lock"}
+        f.app.runtime.items[7188] = {name = "Blue Gem Lock"}
+        f.locks, f.gems, f.mutations = {[242] = wl or 0, [1796] = dl or 30, [7188] = 2}, 1000, {}
+        f.bagCapacity = 54
+        f.server = function(method, a, b)
+            if method == "GetInventory" then
+                if f.beforeRead then f.beforeRead() end
+                local slots = {{18, 1}, {955, 5}}
+                for _, id in ipairs({242, 1796, 7188}) do
+                    if f.locks[id] > 0 then slots[#slots + 1] = {id, f.locks[id]} end
+                end
+                return {slots = slots, capacity = f.bagCapacity}
+            elseif method == "GetGems" then return f.gems
+            elseif method == "ConvertLock" or method == "Recycle" then
+                f.mutations[#f.mutations + 1] = {method, a, b}
+                if f.refuse then return end
+                if method == "ConvertLock" then
+                    assert(a == 1796 and b == 242 and f.locks[1796] > 0 and f.locks[242] <= 100)
+                    f.locks[1796], f.locks[242] = f.locks[1796] - 1, f.locks[242] + 100
+                else
+                    assert(a == 242 and b == 100 and f.locks[242] >= 100)
+                    f.locks[242] = f.locks[242] - 100
+                    f.gems = f.gems + (f.payout or 5000)
+                end
+                if f.afterMutation then f.afterMutation(method) end
+                if f.loseReply then error("reply lost") end
+                return -- These native operations are one-way, with no reply payload.
+            end
+            error("Unexpected recycle request " .. tostring(method))
+        end
+        f.app.config.options.actionTimeout = 1
+        return f
+    end
+
+    test("Recycling 30 DL consumes exactly 3000 converted WL and preserves original WL and BGL", function()
+        local f = recycleFixture(35, 37)
+        f.app.recycle.start(30)
+        assert(not f.app.lastError, f.app.lastError)
+        assert(#f.mutations == 60 and f.locks[1796] == 5 and f.locks[242] == 37 and f.locks[7188] == 2)
+        assert(f.gems == 151000 and f.inventory:count(1796) == 5 and f.inventory:count(242) == 37)
+        local s = f.app.recycle.progress()
+        assert(s.targetDL == 30 and s.convertedDL == 30 and s.recycledWL == 3000 and s.gems == 150000)
+        assert(not s.pending and not f.app.job)
+        for i, op in ipairs(f.mutations) do assert(op[1] == (i % 2 == 1 and "ConvertLock" or "Recycle")) end
+    end)
+
+    test("Recycle validates target, DL supply, existing WL, and Auto Buy before consuming locks", function()
+        for _, amount in ipairs({0, -1, 1.5, 201, math.huge}) do
+            local f = recycleFixture(30)
+            rejects(function() f.app.recycle.start(amount) end, "integer")
+            assert(#f.mutations == 0)
+        end
+        local f = recycleFixture(2)
+        f.app.recycle.start(3)
+        assert(f.app.lastError:find("Not enough Diamond", 1, true) and #f.mutations == 0)
+        f = recycleFixture(30, 101)
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("at most 100", 1, true) and #f.mutations == 0)
+        f = recycleFixture(30)
+        f.app.autoBuyEnabled = true
+        rejects(function() f.app.recycle.start(1) end, "Auto Buy")
+        assert(#f.mutations == 0)
+    end)
+
+    test("Full backpack blocks a new WL stack but allows the last DL to release its slot", function()
+        local f = recycleFixture(2)
+        f.bagCapacity = 4
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("free backpack slot", 1, true) and #f.mutations == 0)
+        f = recycleFixture(1)
+        f.bagCapacity = 4
+        f.app.recycle.start(1)
+        assert(not f.app.lastError and #f.mutations == 2 and f.locks[1796] == 0)
+    end)
+
+    test("A refused conversion is never retried, including after resuming", function()
+        local f = recycleFixture(2)
+        f.refuse = true
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("Unconfirmed convert", 1, true) and #f.mutations == 1)
+        assert(f.app.recycle.progress().pending.kind == "convert")
+        f.app.recycle.start(1)
+        assert(#f.mutations == 1 and f.locks[1796] == 2)
+    end)
+
+    test("Lost conversion reply resumes with inventory evidence without another conversion", function()
+        local f = recycleFixture(2, 20)
+        f.loseReply = true
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("reply lost", 1, true) and #f.mutations == 1)
+        f.loseReply = false
+        f.app.recycle.start(1)
+        assert(not f.app.lastError, f.app.lastError)
+        assert(#f.mutations == 2 and f.mutations[2][1] == "Recycle" and f.locks[1796] == 1 and f.locks[242] == 20)
+    end)
+
+    test("Lost recycle reply is confirmed on resume without consuming another DL", function()
+        local f = recycleFixture(2)
+        f.afterMutation = function(method) if method == "Recycle" then f.loseReply = true end end
+        f.app.recycle.start(1)
+        assert(f.app.lastError and #f.mutations == 2 and f.app.recycle.progress().pending.kind == "recycle")
+        f.afterMutation, f.loseReply = nil, false
+        f.app.recycle.start(1)
+        assert(not f.app.lastError and #f.mutations == 2 and f.gems == 6000)
+        assert(f.app.recycle.progress().recycledWL == 100)
+    end)
+
+    test("Stop after conversion leaves a resumable batch and prevents recycling while stopped", function()
+        local f = recycleFixture(2)
+        f.afterMutation = function() f.app:stop() end
+        f.app.recycle.start(2)
+        assert(#f.mutations == 1 and f.locks[242] == 100 and not f.app.job)
+        f.afterMutation = nil
+        f.app.recycle.start(2)
+        assert(not f.app.lastError and #f.mutations == 4 and f.locks[242] == 0 and f.locks[1796] == 0)
+    end)
+
+    test("Unexpected BGL changes stop a pending conversion without recycling", function()
+        local f = recycleFixture(2)
+        f.afterMutation = function() f.locks[7188] = 1 end
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("Unexpected lock balances", 1, true) and #f.mutations == 1)
+    end)
+
+    test("Missing gem confirmation does not cause a repeated recycle", function()
+        local f = recycleFixture(2)
+        f.payout = 0
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("Unconfirmed recycle", 1, true) and #f.mutations == 2)
+        f.app.recycle.start(1)
+        assert(#f.mutations == 2 and f.app.recycle.progress().pending.kind == "recycle")
+    end)
+
+    test("Resume requires the original target and survives an explicit script reload", function()
+        local f = recycleFixture(2)
+        f.loseReply = true
+        f.app.recycle.start(1)
+        local app = f.reload().App
+        app.runtime = f.app.runtime
+        f.app, f.loseReply = app, false
+        app.recycle.start(2)
+        assert(app.lastError:find("saved DL target", 1, true) and #f.mutations == 1)
+        app.recycle.start(1)
+        assert(not app.lastError, app.lastError)
+        assert(#f.mutations == 2 and app.recycle.progress().recycledWL == 100)
+    end)
+
+    test("Clearing stopped progress persists across reload without any server mutation", function()
+        local f = recycleFixture(2)
+        f.refuse = true
+        f.app.recycle.start(1)
+        f.app.recycle.clear()
+        assert(f.app.recycle.progress() == nil and #f.mutations == 1)
+        local app = f.reload().App
+        assert(app.recycle.progress() == nil and #f.mutations == 1)
+    end)
+
+    test("The recycler UI accepts an amount, starts stopped, and rejects farming overlap", function()
+        local f, app, controls = actualUIFixture()
+        local toggle = controls["Auto recycle DL as WL"]
+        assert(toggle and not toggle.Value and app.job == nil)
+        controls["DL amount to recycle"].Props.Callback("30")
+        app.job, app.jobToken = "pnb", app.token
+        toggle:Set(true)
+        assert(app.job == "pnb" and not toggle.Value)
+        app.job, app.jobToken = nil, nil
+        controls["Show saved recycle progress"].Props.Callback()
+        assert(controls["Recycle progress"].Desc:find("No saved", 1, true))
+        f.app = app
+        recycleFixture(35, 37, f)
+        f.spawn = function(fn, ...) return fn(...) end
+        toggle:Set(true)
+        assert(not app.lastError, app.lastError)
+        assert(not toggle.Value and not app.job and #f.mutations == 60 and f.locks[1796] == 5)
+        assert(controls["Recycle progress"].Desc:find("3000/3000", 1, true))
+        app.job, app.jobToken = "recycle", app.token
+        controls["Auto buy"]:Set(true)
+        assert(not app.autoBuyEnabled and not controls["Auto buy"].Value)
+    end)
+
+    test("Inventory-only connections can recycle without movement hooks", function()
+        local f = recycleFixture(1)
+        f.app.runtime.body = nil
+        f.app.recycle.start(1)
+        assert(not f.app.lastError and #f.mutations == 2)
+    end)
+
+    test("World changes after conversion stop before any WL are recycled", function()
+        local f = recycleFixture(2)
+        f.afterMutation = function() f.world.name = "OTHER" end
+        f.app.recycle.start(1)
+        assert(f.app.lastError:find("world changed", 1, true) and #f.mutations == 1 and f.locks[242] == 100)
+    end)
+
+    test("Delayed server balances are polled without duplicating the conversion", function()
+        local f = recycleFixture(2)
+        local update, nativeServer = nil, f.server
+        f.server = function(method, a, b)
+            if method == "ConvertLock" then
+                f.mutations[#f.mutations + 1] = {method, a, b}
+                update = os.clock() + 0.4
+                return
+            end
+            return nativeServer(method, a, b)
+        end
+        f.beforeRead = function()
+            if update and os.clock() >= update then
+                f.locks[1796], f.locks[242], update = f.locks[1796] - 1, f.locks[242] + 100, nil
+            end
+        end
+        f.app.recycle.start(1)
+        assert(not f.app.lastError, f.app.lastError)
+        assert(#f.mutations == 2 and f.locks[1796] == 1 and f.locks[242] == 0)
+    end)
+end
+
+
+do
+    local function storeFixture()
+        local f=fixture()
+        f.app.job,f.app.jobToken=nil,nil
+        f.store=f.app.store
+        f.offer={key="growblox_calendar",price=85000,stock=100}
+        f.stock,f.serverTime,f.gems,f.gemChecks,f.buys=0,86400*21000-25200+500,300000,0,0
+        f.services.Workspace.GetAttribute=function(_,key) assert(key=="StockLeft_growblox_calendar");return f.stock end
+        f.services.Workspace.GetServerTimeNow=function()return f.serverTime+os.clock()end
+        f.server=function(method,key)
+            if method=="GetGems" then f.gemChecks=f.gemChecks+1; if f.gemFault then error("gem service unavailable") end;return f.gems end
+            assert(method=="BuyItem" and key=="growblox_calendar")
+            f.buys=f.buys+1
+            if f.buy then return f.buy() end
+            f.gems=f.gems-85000
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        return f
+    end
+
+    test("Calendar warms gem balance while sold out without sending premature purchases",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.gemChecks==1 and f.buys==0 and f.store.enabled)
+        assert(f.store.status:find("Waiting for stock",1,true))
+    end)
+
+    test("Server midnight triggers a calendar attempt despite a stale zero stock attribute",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1);f.store.tick()
+        f.serverTime=86400*21001-25200
+        f.store.tick()
+        assert(f.buys==1 and f.gemChecks==1 and f.store.bought==1 and not f.store.enabled)
+        assert(f.store.diagnostics():find("resetWindow=true",1,true))
+    end)
+
+    test("A sold-out rejection remains armed and retries to a confirmed purchase",function()
+        local f=storeFixture()
+        f.serverTime=86400*21001-25200
+        f.buy=function()
+            if f.buys==1 then return false,"SOLD OUT - try again after restock" end
+            f.gems=f.gems-85000;return true,{gems=f.gems,items={{15822,1}}}
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.enabled and not f.store.pending and f.store.lastError:find("SOLD OUT",1,true))
+        task.wait(0.6);f.store.tick()
+        assert(f.buys==2 and f.store.bought==1 and not f.store.enabled)
+    end)
+
+    test("Temporary rate refusals do not turn off the calendar buyer",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()return false,"You're buying too fast. Please wait."end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.enabled and f.buys==1)
+        f.store.tick();assert(f.buys==1)
+        task.wait(2.1);f.store.tick();assert(f.buys==2 and f.store.enabled)
+    end)
+
+    test("Read-only gem check failures keep the buyer armed and send no purchase",function()
+        local f=storeFixture()
+        f.stock,f.gemFault=100,true
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.enabled and f.buys==0 and not f.store.pending)
+        f.gemFault=false;task.wait(5.1);f.store.tick()
+        assert(f.buys==1 and f.store.bought==1)
+    end)
+
+    test("Unknown explicit purchase refusal is retained across re-arming and reload",function()
+        local f=storeFixture()
+        f.stock=100;f.buy=function()return false,"Your backpack is full."end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(not f.store.enabled and not f.store.pending and f.store.lastError:find("backpack",1,true))
+        f.store.arm(f.offer,1)
+        assert(f.store.lastError:find("backpack",1,true))
+        local app=f.reload().App
+        local history=app.store.diagnostics()
+        assert(history:find("backpack is full",1,true) and not app.store.enabled)
+    end)
+
+    test("A lost BuyItem reply blocks duplicate attempts across re-arm and reload",function()
+        local f=storeFixture()
+        f.stock=100;f.buy=function()error("connection lost after purchase")end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(not f.store.enabled and f.store.pending and f.buys==1)
+        rejects(function()f.store.arm(f.offer,1)end,"unconfirmed")
+        local app=f.reload().App;app.runtime=f.app.runtime
+        rejects(function()app.store.arm(f.offer,1)end,"unconfirmed")
+        assert(app.store.diagnostics():find("connection lost after purchase",1,true) and f.buys==1)
+    end)
+
+    test("Malformed purchase success is treated as unknown rather than retried",function()
+        local f=storeFixture()
+        f.stock=100;f.buy=function()return true,nil end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.pending and not f.store.enabled and f.buys==1 and f.store.bought==0)
+    end)
+
+    test("Quantity counts confirmed purchases while insufficient gems leave the buyer armed",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,10)
+        for i=1,10 do f.store.tick();task.wait(0.2) end
+        assert(f.buys==3 and f.store.bought==3 and f.gems==45000 and f.store.enabled)
+        assert(f.store.status:find("Waiting for gems",1,true))
+    end)
+
+    test("Confirmed purchases reuse the returned gem balance without an RPC before every buy",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,3)
+        for i=1,3 do f.store.tick();task.wait(0.2) end
+        assert(f.buys==3 and f.gemChecks==1 and not f.store.enabled)
+    end)
+
+    test("Seasonally unavailable calendars never trigger a midnight purchase",function()
+        local f=storeFixture()
+        f.stock,f.serverTime=-1,86400*21001-25200
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==0 and f.store.enabled)
+    end)
+
+    test("Pending game requests delay buying without disabling it",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1);f.app.pending=1
+        f.store.tick();assert(f.buys==0 and f.store.enabled)
+        f.app.pending=0;f.store.tick();assert(f.buys==1)
+    end)
+
+    test("Stock polling exceptions are caught and saved instead of silently losing the worker",function()
+        local f=storeFixture()
+        f.services.Workspace.GetAttribute=function()error("stock read failed")end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(not f.store.enabled and f.store.lastError:find("stock read failed",1,true))
+        assert(f.store.diagnostics():find("stock read failed",1,true))
+    end)
+
+    test("World changes stop an armed buyer before a purchase",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1);f.world.name=""
+        f.store.tick();assert(not f.store.enabled and f.buys==0)
+    end)
+
+    test("Native Store price overrides are checked before buying",function()
+        local f=storeFixture()
+        local key=f.services.HttpService:JSONEncode({growblox_calendar=350000})
+        f.services.ReplicatedStorage.GetAttribute=function(_,name)if name=="StorePrices" then return key end;return "session-registry"end
+        f.stock=100;f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==0 and f.store.enabled and f.store.price==350000)
+    end)
+
+    test("Read-only Store check reports server balance and stock without sending BuyItem",function()
+        local f=storeFixture()
+        local native=f.server
+        f.server=function(method,...)
+            if method=="GetInventory" then return {slots={{15822,1}},capacity=54} end
+            return native(method,...)
+        end
+        local text=f.store.check()
+        assert(f.buys==0 and f.gemChecks==1 and text:find("calendars=1",1,true))
+        assert(text:find("no purchase sent",1,true))
+    end)
+
+    test("Actual Auto Buy UI worker stays armed after sold out, then confirms a purchase with Store closed",function()
+        local f,app,controls,workers=actualUIFixture()
+        local stock,buys,gems=100,0,300000
+        f.services.Workspace.GetAttribute=function()return stock end
+        f.services.Workspace.GetServerTimeNow=function()return 86400*21001-25200+os.clock()end
+        local nativeWorld=app.runtime.world
+        nativeWorld.call=function(method)
+            if method=="GetGems" then return gems end
+            if method=="GetInventory" then return {slots={{15822,1}},capacity=54} end
+            assert(method=="BuyItem")
+            buys=buys+1
+            if buys==1 then return false,"Sold out" end
+            gems=gems-85000
+            return true,{items={{15822,1}},gems=gems}
+        end
+        app.runtime.items[15822]={name="Growblox Calendar"}
+        local toggle=controls["Auto buy"]
+        toggle:Set(true)
+        local worker=workers[#workers]
+        -- The real perpetual worker owns this coroutine; individual RPC tasks run inline.
+        f.spawn=function(fn,...)return fn(...)end
+        local co=coroutine.create(worker)
+        local nativeWait=task.wait
+        task.wait=function(seconds)nativeWait(seconds);coroutine.yield()end
+        assert(coroutine.resume(co))
+        assert(buys==1 and toggle.Value and app.store.enabled)
+        for i=1,8 do
+            assert(coroutine.resume(co))
+            if app.store.bought==1 then break end
+        end
+        task.wait=nativeWait
+        assert(buys==2 and app.store.bought==1 and not toggle.Value)
+        assert(app.store.lastError:find("Sold out",1,true))
+        assert(controls["Store status"].Desc:find("1/1",1,true))
+        app.alive=false
+    end)
+
+    test("Store diagnostics UI shows and copies the saved error after re-arming",function()
+        local f,app,controls=actualUIFixture()
+        app.store.lastError="Server refused: diagnostic test"
+        controls["Show Store attempt history"].Props.Callback()
+        assert(controls["Last Store error"].Desc:find("diagnostic test",1,true))
+        local copied
+        setclipboard=function(text)copied=text end
+        controls["Copy Store attempt history"].Props.Callback()
+        setclipboard=nil
+        assert(copied and copied:find("diagnostic test",1,true))
+    end)
+end
+
 return string.format("%d actual-script runtime tests passed (mock services/server)", passed)

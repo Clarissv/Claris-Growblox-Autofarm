@@ -760,7 +760,7 @@ end
 return Navigation
 
 end)()
-local VERSION = "0.1.46"
+local VERSION = "0.1.48"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -6156,6 +6156,413 @@ local sessionOK, sessionProblem = pcall(restoreSession, previousSession)
 App.sessionRestoreError = not sessionOK and tostring(sessionProblem) or nil
 previousSession = nil
 
+-- Lock recycling is a finite, explicitly started job; mutation requests are never retried.
+App.recycle = (function()
+    local api = {status = "Off. Enter a DL amount, then start."}
+    local file = ROOT .. "/recycle.json"
+    local state, loaded = nil, false
+    local function integer(n, low, high)
+        return type(n) == "number" and n == math.floor(n) and n >= low and n <= high
+    end
+    local function validate(s)
+        assert(type(s) == "table" and s.version == 1 and s.userId == ACCOUNT_ID, "Invalid recycle checkpoint.")
+        assert(integer(s.targetDL, 1, 200) and integer(s.convertedDL, 0, s.targetDL)
+            and integer(s.recycledWL, 0, s.convertedDL * 100)
+            and s.recycledWL % 100 == 0 and s.convertedDL * 100 - s.recycledWL <= 100
+            and integer(s.gems, 0, 1e15), "Invalid recycle progress.")
+        for _, key in ipairs({"expectedWL", "expectedDL", "expectedBGL"}) do
+            assert(integer(s[key], 0, 200), "Invalid saved lock balance.")
+        end
+        if s.pending then
+            local p = s.pending
+            assert(type(p) == "table" and (p.kind == "convert" or p.kind == "recycle")
+                and integer(p.gems, 0, 1e15), "Invalid pending recycle operation.")
+            if p.kind == "convert" then
+                assert(s.convertedDL < s.targetDL and s.recycledWL == s.convertedDL * 100
+                    and s.expectedDL >= 1 and s.expectedWL <= 100, "Invalid pending conversion.")
+            else
+                assert(s.convertedDL * 100 - s.recycledWL == 100 and s.expectedWL >= 100,
+                    "Invalid pending WL recycle.")
+            end
+        end
+        return s
+    end
+    local function read()
+        if not loaded then
+            if exists(file) then
+                local record = decode(readfile(file))
+                if not (type(record) == "table" and record.version == 1 and record.userId == ACCOUNT_ID and record.cleared) then
+                    state = validate(record)
+                end
+            end
+            loaded = true
+        end
+        return state
+    end
+    local function save()
+        validate(state)
+        writeJSON(file, state)
+    end
+    local function report(text)
+        api.status = text
+        if state then
+            api.status = api.status .. "\nDL converted: " .. state.convertedDL .. "/" .. state.targetDL
+                .. " | WL recycled: " .. state.recycledWL .. "/" .. state.targetDL * 100
+                .. "\nMeasured gem gain: " .. state.gems
+        end
+        setStatus(text)
+        if api.onStatus then pcall(api.onStatus, api.status) end
+    end
+    local function guard(r, name, token)
+        checkpoint(token)
+        assert(App.runtime == r, "Game connection changed. Stop and inspect lock balances before resuming.")
+        assert(r.world.name == name and not pickerOpen(r), "The world changed. Inspect inventory before resuming.")
+        assert(not player:GetAttribute("Frozen"), "Your character is frozen.")
+        if r.body then
+            local avatar = r.body.state()
+            assert(avatar.active and not avatar.dead, "Wait until your character is ready before resuming.")
+        end
+    end
+    local function snapshot(r, name, token)
+        guard(r, name, token)
+        local bag = bounded(r.world.call, App.config.options.actionTimeout, token, "GetInventory")
+        guard(r, name, token)
+        assert(type(bag) == "table" and type(bag.slots) == "table", "Cannot verify lock inventory.")
+        local counts, used = {}, 0
+        for _, slot in pairs(bag.slots) do
+            assert(type(slot) == "table" and integer(slot[1], 0, 65535) and integer(slot[2], 0, 200),
+                "Invalid inventory slot while verifying locks.")
+            if slot[2] > 0 then used = used + 1 end
+            counts[slot[1]] = (counts[slot[1]] or 0) + slot[2]
+        end
+        local gems = bounded(r.world.call, App.config.options.actionTimeout, token, "GetGems")
+        guard(r, name, token)
+        assert(integer(gems, 0, 1e15), "Cannot verify gem balance.")
+        -- Native UI changes these optimistically; this job mirrors only server-confirmed counts.
+        for _, id in ipairs({242, 1796, 7188}) do
+            local difference = (counts[id] or 0) - r.inventory:count(id)
+            if difference > 0 then r.inventory:add(id, difference)
+            elseif difference < 0 then r.inventory:remove(id, -difference) end
+        end
+        return {wl = counts[242] or 0, dl = counts[1796] or 0, bgl = counts[7188] or 0,
+            gems = gems, used = used, capacity = bag.capacity or r.inventory.capacity}
+    end
+    local function unchanged(bag)
+        return bag.wl == state.expectedWL and bag.dl == state.expectedDL and bag.bgl == state.expectedBGL
+    end
+    local function settle(r, name, token)
+        local p = state.pending
+        local expectedWL = state.expectedWL + (p.kind == "convert" and 100 or -100)
+        local expectedDL = state.expectedDL - (p.kind == "convert" and 1 or 0)
+        local deadline = os.clock() + App.config.options.actionTimeout
+        while true do
+            local bag = snapshot(r, name, token)
+            if bag.wl == expectedWL and bag.dl == expectedDL and bag.bgl == state.expectedBGL
+                and (p.kind == "convert" or bag.gems > p.gems) then
+                if p.kind == "convert" then state.convertedDL = state.convertedDL + 1
+                else
+                    state.recycledWL = state.recycledWL + 100
+                    state.gems = state.gems + bag.gems - p.gems
+                end
+                state.expectedWL, state.expectedDL, state.pending = bag.wl, bag.dl, nil
+                save()
+                report("Server balances confirmed.")
+                return
+            end
+            assert(bag.bgl == state.expectedBGL
+                and (bag.wl == state.expectedWL or bag.wl == expectedWL)
+                and (bag.dl == state.expectedDL or bag.dl == expectedDL),
+                "Unexpected lock balances. No retry; inspect inventory before resuming.")
+            assert(os.clock() < deadline,
+                "Unconfirmed " .. p.kind .. ". No retry was sent; inspect inventory and gems before resuming.")
+            pause(0.2, token)
+        end
+    end
+    local function run(target, token)
+        local r = runtime()
+        local name = r.world.name
+        local bag = snapshot(r, name, token)
+        read()
+        if not state or (not state.pending and state.recycledWL == state.targetDL * 100) then
+            assert(bag.dl >= target, "Not enough Diamond Locks in the backpack for this target.")
+            assert(bag.wl <= 100, "Keep at most 100 existing WL so conversion has room; existing WL will be preserved.")
+            state = {version = 1, userId = ACCOUNT_ID, targetDL = target, convertedDL = 0, recycledWL = 0,
+                gems = 0, expectedWL = bag.wl, expectedDL = bag.dl, expectedBGL = bag.bgl}
+            save()
+        else
+            assert(target == state.targetDL, "Resume the saved DL target, or clear stopped progress after checking inventory.")
+        end
+        if state.pending then
+            report("Checking the previous request; it will not be resent...")
+            settle(r, name, token)
+        end
+        while state.recycledWL < state.targetDL * 100 do
+            bag = snapshot(r, name, token)
+            assert(unchanged(bag), "Lock balances changed outside this run. Inspect inventory before resuming.")
+            local kind = state.convertedDL * 100 > state.recycledWL and "recycle" or "convert"
+            if kind == "convert" then
+                assert(bag.dl >= 1 and bag.wl <= 100, "Not enough DL or room for 100 WL.")
+                assert(bag.wl > 0 or bag.dl == 1 or (integer(bag.capacity, 1, 10000) and bag.used < bag.capacity),
+                    "Make one free backpack slot for the converted WL.")
+            end
+            state.pending = {kind = kind, gems = bag.gems}
+            save() -- Persist before the one-way request, including across Stop/reload.
+            guard(r, name, token)
+            report(kind == "convert" and "Converting one DL into 100 WL..." or "Recycling 100 converted WL...")
+            if kind == "convert" then
+                bounded(r.world.call, App.config.options.actionTimeout, token, "ConvertLock", 1796, 242)
+            else
+                bounded(r.world.call, App.config.options.actionTimeout, token, "Recycle", 242, 100)
+            end
+            settle(r, name, token)
+            pause(0.2, token)
+        end
+        report("Finished recycling the requested DL amount.")
+    end
+    function api.progress() return read() end
+    function api.clear()
+        idle()
+        read() -- A damaged checkpoint must be inspected rather than silently overwritten.
+        writeJSON(file, {version = 1, userId = ACCOUNT_ID, cleared = true})
+        state, loaded = nil, true
+        report("Stopped progress cleared. No locks were converted or recycled.")
+    end
+    function api.start(target)
+        idle()
+        assert(not App.autoBuyEnabled, "Turn Auto Buy off before recycling locks.")
+        assert(integer(target, 1, 200), "DL amount must be an integer from 1 to 200.")
+        read()
+        local r = runtime()
+        assert(r.world.name and r.world.name ~= "" and not pickerOpen(r), "Join a world first.")
+        assert(type(r.inventory.count) == "function" and type(r.inventory.add) == "function"
+            and type(r.inventory.remove) == "function", "Live backpack hooks are needed for lock recycling.")
+        App.token = App.token + 1
+        local token = App.token
+        App.job, App.jobToken, App.lastError = "recycle", token, nil
+        syncRunToggles()
+        task.spawn(function()
+            local ok, issue = pcall(run, target, token)
+            App.job, App.jobToken = nil, nil
+            syncRunToggles()
+            if not ok and App.alive then
+                App.lastError = tostring(issue)
+                report("Recycle stopped: " .. tostring(issue))
+                if token == App.token then notify(tostring(issue)) end
+            end
+        end)
+    end
+    return api
+end)()
+
+-- Store requests use server replies as the purchase authority; replicated stock is advisory.
+App.store = (function()
+    local api = {enabled=false, busy=false, bought=0, quantity=1, attempts=0, status="Off.", history={}}
+    local file = ROOT .. "/store-history.json"
+    local loaded, nextAt, balanceAt, balance, sessionRuntime = false, 0, -math.huge, nil, nil
+    local function persist()
+        writeJSON(file, {version=1, userId=ACCOUNT_ID, history=api.history, lastError=api.lastError, pending=api.pending})
+    end
+    function api.load()
+        if loaded then return end
+        if exists(file) then
+            local record=decode(readfile(file))
+            assert(type(record)=="table" and record.version==1 and record.userId==ACCOUNT_ID
+                and type(record.history)=="table", "Invalid saved Store history.")
+            api.history, api.lastError, api.pending = record.history, record.lastError, record.pending
+        end
+        loaded=true
+    end
+    local function display(text)
+        api.status=text
+        if api.onStatus then pcall(api.onStatus, text) end
+    end
+    local function log(text)
+        local line=os.date("%Y-%m-%d %H:%M:%S") .. " | " .. text
+        table.insert(api.history,1,line)
+        while #api.history>60 do table.remove(api.history) end
+        table.insert(App.logs,1,"Store: " .. line)
+        while #App.logs>30 do table.remove(App.logs) end
+        local ok, issue=pcall(persist)
+        api.historyError=not ok and tostring(issue) or nil
+    end
+    function api.stop(text, failure)
+        api.enabled, App.autoBuyEnabled=false,false
+        if failure then api.lastError=text end
+        log(text)
+        display(text)
+    end
+    local function connected(r)
+        return r and App.runtime==r and r.world and r.world.name and r.world.name~="" and not pickerOpen(r)
+    end
+    local function price(offer)
+        local ok, prices=pcall(function()
+            local raw=ReplicatedStorage:GetAttribute("StorePrices")
+            return type(raw)=="string" and decode(raw) or nil
+        end)
+        local current=ok and type(prices)=="table" and tonumber(prices[offer.key]) or nil
+        return current and current>=0 and math.floor(current) or offer.price
+    end
+    function api.arm(offer, quantity)
+        api.load()
+        assert(App.alive and not App.configuring and not api.busy and App.pending==0, "Wait for the current game request to settle.")
+        assert(App.job~="recycle", "Stop lock recycling before enabling Auto Buy.")
+        assert(not api.pending, "A previous purchase is unconfirmed. Inspect inventory and Store history before clearing it.")
+        assert(type(offer)=="table" and type(offer.key)=="string" and type(offer.price)=="number", "Invalid Store offer.")
+        assert(type(quantity)=="number" and quantity==math.floor(quantity) and quantity>=1 and quantity<=100,
+            "Quantity must be an integer from 1 to 100.")
+        assert(connected(App.runtime), "Connect to a world first.")
+        api.offer, api.quantity, api.bought, api.attempts=offer,quantity,0,0
+        api.enabled, App.autoBuyEnabled=true,true
+        sessionRuntime=App.runtime
+        nextAt,balanceAt,balance=0,-math.huge,nil
+        log("Armed " .. offer.key .. "; target=" .. quantity .. "; prior error=" .. tostring(api.lastError))
+        display("Armed. Checking gem balance before the restock...")
+    end
+    local function rejected(message)
+        local text=tostring(message or "Server refused without a reason")
+        local lower=text:lower()
+        if lower:find("sold out",1,true) or lower:find("out of stock",1,true) or lower:find("no stock",1,true)
+            or lower:find("restock",1,true) then return "stock",text end
+        if lower:find("too fast",1,true) or lower:find("too many",1,true) or lower:find("try again",1,true)
+            or lower:find("cooldown",1,true) or lower:find("slow down",1,true)
+            or lower:find("rate limit",1,true) or lower:find("please wait",1,true) then return "busy",text end
+        if lower:find("not enough gem",1,true) or lower:find("enough gems",1,true)
+            or lower:find("insufficient gem",1,true) or lower:find("afford",1,true) then return "gems",text end
+        return "stop",text
+    end
+    local function step()
+        if os.clock()<nextAt then return end
+        local r=sessionRuntime
+        if not connected(r) then api.stop("Stopped: world connection changed. Re-arm after reconnecting.",true); return end
+        if App.pending>0 then display("Waiting for current game request; Auto Buy remains armed."); return end
+        local offer=api.offer
+        local now=Workspace:GetServerTimeNow()
+        local elapsed=(now+25200)%86400
+        local stock=Workspace:GetAttribute("StockLeft_" .. offer.key)
+        api.observedStock,api.serverTime=stock,now
+        -- During the first two minutes after server midnight, ask the server even if replication still says zero.
+        local resetWindow=offer.key=="growblox_calendar" and elapsed<120
+        local due=not offer.stock or stock==nil or type(stock)~="number" or stock>0 or resetWindow
+        if stock==-1 then
+            display("Offer unavailable for the current season; still armed.")
+            return
+        end
+        local cost=price(offer)
+        -- Warm the balance while waiting. A known sufficient balance needs no pre-purchase RPC at midnight.
+        if balance==nil or not due and os.clock()-balanceAt>=30 or balance and balance<cost and os.clock()-balanceAt>=5 then
+            local result=table.pack(pcall(bounded,r.world.call,App.config.options.actionTimeout,nil,"GetGems"))
+            if not result[1] or type(result[2])~="number" then
+                nextAt=os.clock()+5
+                local issue="Gem check failed (no purchase sent): " .. tostring(result[1] and result[2] or result[2])
+                api.lastError=issue;log(issue);display(issue .. "; retrying in 5 seconds; still armed.")
+                return
+            end
+            balance,balanceAt=result[2],os.clock()
+        end
+        if not api.enabled or not App.alive then return end
+        if not connected(r) then error("World changed during gem check") end
+        api.gems,api.price=balance,cost
+        if balance<cost then
+            display("Waiting for gems: " .. balance .. "/" .. cost .. "; still armed.")
+            return
+        end
+        if not due then
+            display("Waiting for stock; next server reset in " .. math.ceil((86400-elapsed)/60) .. " minutes. Gems ready: " .. balance)
+            return
+        end
+        api.attempts=api.attempts+1
+        api.pending={key=offer.key, serverTime=now, beforeGems=balance, attempt=api.attempts}
+        persist() -- A lost reply stays unconfirmed across re-arm/reload; never blindly retry it.
+        log("BuyItem attempt=" .. api.attempts .. "; key=" .. offer.key .. "; stock=" .. tostring(stock)
+            .. "; serverTime=" .. now .. "; gems=" .. balance .. "; resetWindow=" .. tostring(resetWindow))
+        display("Buying " .. offer.key .. " (attempt " .. api.attempts .. ")...")
+        local accepted,result=bounded(r.world.call,App.config.options.actionTimeout,nil,"BuyItem",offer.key)
+        if accepted==false then
+            api.pending=nil
+            local kind,message=rejected(result)
+            api.lastError="Server refused: " .. message
+            log(api.lastError)
+            if kind=="stop" then api.stop(api.lastError,true); return end
+            if kind=="gems" then balance,balanceAt=nil,-math.huge end
+            nextAt=os.clock()+(kind=="stock" and (resetWindow and 0.5 or 5) or 2)
+            display(api.lastError .. "; still armed; will retry.")
+            return
+        end
+        assert(accepted==true and type(result)=="table", "Unconfirmed purchase reply; inspect inventory before clearing the saved attempt.")
+        api.pending=nil
+        api.bought=api.bought+1
+        balance=type(result.gems)=="number" and result.gems or math.max(0,balance-cost)
+        balanceAt=os.clock()
+        log("Purchase confirmed; key=" .. offer.key .. "; count=" .. api.bought .. "/" .. api.quantity .. "; gems=" .. balance)
+        -- Reconcile the local backpack from server state without delaying the next purchase.
+        api.inventoryDirty=true
+        if api.bought>=api.quantity then api.stop("Target reached: " .. api.bought .. "/" .. api.quantity)
+        else display("Purchase confirmed: " .. api.bought .. "/" .. api.quantity .. "; still armed.") end
+        nextAt=os.clock()+0.1
+    end
+    function api.tick()
+        if not App.alive or not api.enabled or api.busy then return end
+        api.busy=true
+        local ok,issue=pcall(step)
+        api.busy=false
+        if not ok then api.stop("Stopped: " .. tostring(issue) .. (api.pending and " | Purchase outcome unknown; inspect inventory." or ""),true) end
+    end
+    local function check()
+        assert(not api.enabled and not api.busy,"Turn Auto Buy off before checking the Store.")
+        api.load()
+        local r=App.runtime
+        assert(connected(r),"Connect to a world first.")
+        local gems=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetGems")
+        assert(type(gems)=="number","GetGems did not return a numeric balance.")
+        local bag=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetInventory")
+        assert(connected(r),"World changed during the Store check.")
+        assert(type(bag)=="table" and type(bag.slots)=="table","GetInventory did not return a backpack.")
+        local used,calendars=0,0
+        for _,slot in pairs(bag.slots) do
+            assert(type(slot)=="table" and type(slot[1])=="number" and type(slot[2])=="number","Invalid inventory slot.")
+            if slot[2]>0 then used=used+1 end
+            if slot[1]==15822 then calendars=calendars+slot[2] end
+        end
+        local now=Workspace:GetServerTimeNow()
+        local stock=Workspace:GetAttribute("StockLeft_growblox_calendar")
+        local cost=price({key="growblox_calendar",price=85000})
+        local text="Read-only Store check passed; no purchase sent. Server time=" .. now
+            .. "; calendar stock=" .. tostring(stock) .. "; gems=" .. gems .. "; price=" .. cost
+            .. "; calendars=" .. calendars .. "; backpack=" .. used .. "/" .. tostring(bag.capacity)
+        if gems<cost then text=text .. " | Not enough gems for a calendar." end
+        if type(bag.capacity)=="number" and used>=bag.capacity and calendars==0 then
+            text=text .. " | Free a backpack slot before buying."
+        end
+        text=text .. " | Buying permission and live restock remain untested."
+        log(text);display(text)
+        return text
+    end
+    function api.check()
+        idle()
+        App.configuring=true
+        local ok,result=pcall(check)
+        App.configuring=false
+        if not ok then error(result,0) end
+        return result
+    end
+    function api.diagnostics()
+        api.load()
+        return "Claris v" .. VERSION .. " Store history\nEnabled=" .. tostring(api.enabled)
+            .. "; confirmed=" .. api.bought .. "/" .. api.quantity .. "; attempts=" .. api.attempts
+            .. "\nLast error: " .. tostring(api.lastError) .. "\nUnconfirmed purchase: " .. tostring(api.pending and api.pending.key)
+            .. "\nHistory save error: " .. tostring(api.historyError) .. "\n" .. table.concat(api.history,"\n")
+    end
+    function api.clearPending()
+        idle()
+        assert(not api.enabled and not api.busy,"Turn Auto Buy off and wait first.")
+        api.load()
+        api.pending=nil
+        log("User cleared the unconfirmed attempt after inspecting inventory.")
+        display("Unconfirmed attempt cleared. Re-arm only for additional purchases.")
+    end
+    return api
+end)()
+
 if env.ClarisGrowbloxTest then
     return { App = App, Core = Core, start = start, checkpoint = checkpoint,
         runTransfer = runTransfer, runPNB = runPNB, refreshInventory = refreshInventory,
@@ -7055,102 +7462,140 @@ settingsTab:Button({ Title = "Copy diagnostics", Callback = function()
     if clipboard then clipboard(text); notify("Diagnostics copied.") else print(text); notify("Diagnostics printed to the console.") end
 end })
 settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy() end })
--- Store purchases are an independent, explicitly armed session task.
+-- Store UI delegates to the tested purchase controller.
 ;(function()
-    local tab = window:Tab({Title = "Auto Buy", Icon = "shopping-cart"})
-    local offers = { ["Growblox Calendar"] = {key="growblox_calendar", price=85000, stock=100} }
-    local selected, quantity, bought, enabled, busy = "Growblox Calendar", 1, 0, false, false
-    local status = tab:Paragraph({Title="Store status", Desc="Off. Works with the native Store closed."})
-    local toggle, dropdown, worker, workerStarted
-    local function report(text)
-        paragraphSet(status, "Store status", text .. "\nConfirmed purchases: " .. bought .. "/" .. quantity)
+    local api=App.store
+    local tab=window:Tab({Title="Auto Buy",Icon="shopping-cart"})
+    local offers={ ["Growblox Calendar"]={key="growblox_calendar",price=85000,stock=100} }
+    local selected,quantity="Growblox Calendar",1
+    local status=tab:Paragraph({Title="Store status",Desc="Off. Error history is retained when re-arming."})
+    local history=tab:Paragraph({Title="Last Store error",Desc="No saved error loaded."})
+    local toggle,dropdown,workerStarted,updating
+    api.onStatus=function(text)
+        paragraphSet(status,"Store status",text .. "\nConfirmed purchases: " .. api.bought .. "/" .. api.quantity)
+        paragraphSet(history,"Last Store error",api.lastError or "No errors recorded.")
+        if toggle and toggle.Value~=api.enabled then
+            updating=true;pcall(function()toggle:Set(api.enabled)end);updating=false
+        end
     end
-    local function stop(text)
-        enabled = false
-        if toggle then pcall(function() toggle:Set(false) end) end
-        report(text)
+    local function showHistory()
+        local ok,text=pcall(api.diagnostics)
+        paragraphSet(history,"Store attempt history",ok and text or tostring(text))
+        return ok,text
     end
-    tab:Paragraph({Title="Buy with gems", Desc="Quantity is the number of store purchases for this run (packs may contain multiple items). Waits for stock and enough gems; stops at the target. Works with the native Store closed. Calendar restocks at 00:00 GMT+7. Settings and toggle reset on script reload. No Robux offers."})
-    dropdown = tab:Dropdown({Title="Store item", Values={"Growblox Calendar"}, Value=selected, SearchBarEnabled=true,
-        Callback=function(value)
-            if enabled or busy then notify("Turn auto buy off and wait before changing the item."); return end
-            if offers[value] then selected=value; bought=0; report("Selected " .. selected) end
-        end})
-    tab:Input({Title="Quantity of purchases", Value="1", Callback=function(value)
-        if enabled or busy then notify("Turn auto buy off and wait before changing quantity."); return end
-        local n=tonumber(value)
-        if not n or n~=math.floor(n) or n<1 or n>100 then notify("Quantity must be an integer from 1 to 100."); return end
-        quantity=n; bought=0; report("Quantity set")
+    tab:Paragraph({Title="Buy with gems",Desc="Choose the number of store purchases. Calendar waits for stock and server midnight GMT+7; during the first two minutes after reset it checks purchases even if stock replication is stale. Sold-out and temporary server refusals keep it armed. Unknown purchase outcomes stop to avoid duplicates. Store UI can stay closed. Settings reset on reload; history is saved. Buying first is not guaranteed."})
+    dropdown=tab:Dropdown({Title="Store item",Values={"Growblox Calendar"},Value=selected,SearchBarEnabled=true,Callback=function(value)
+        if api.enabled or api.busy then notify("Turn Auto Buy off and wait before changing the item.");return end
+        if offers[value] then selected=value end
     end})
-    tab:Button({Title="Load other gem store items", Callback=uiAction(function()
-        assert(not enabled and not busy, "Turn auto buy off first.")
-        assert(type(getgc)=="function", "Executor needs getgc.")
+    tab:Input({Title="Quantity of purchases",Value="1",Callback=function(value)
+        if api.enabled or api.busy then notify("Turn Auto Buy off and wait before changing quantity.");return end
+        local n=tonumber(value)
+        if not n or n~=math.floor(n) or n<1 or n>100 then notify("Quantity must be an integer from 1 to 100.");return end
+        quantity=n
+    end})
+    tab:Button({Title="Load other gem store items",Callback=uiAction(function()
+        assert(not api.enabled and not api.busy,"Turn Auto Buy off first.")
+        assert(type(getgc)=="function","Executor needs getgc.")
         local found
-        for _, object in pairs(getgc(true)) do
+        for _,object in pairs(getgc(true)) do
             if type(object)=="table" and type(rawget(object,"OFFERS"))=="table" then
-                for _, offer in pairs(rawget(object,"OFFERS")) do
-                    if type(offer)=="table" and rawget(offer,"key")=="growblox_calendar" and rawget(offer,"price")==85000 then
-                        found=rawget(object,"OFFERS"); break
-                    end
+                for _,offer in pairs(rawget(object,"OFFERS")) do
+                    if type(offer)=="table" and rawget(offer,"key")=="growblox_calendar" then found=rawget(object,"OFFERS");break end
                 end
             end
             if found then break end
         end
-        assert(found, "Store offers unavailable. Open the native Store then retry.")
+        assert(found,"Store offers unavailable. Open the native Store then retry.")
         local values={}
-        for _, offer in pairs(found) do
+        for _,offer in pairs(found) do
             if type(offer)=="table" and type(offer.key)=="string" and type(offer.name)=="string"
                 and type(offer.price)=="number" and offer.price>0 and not offer.robux and not offer.product
                 and not offer.upgrade and not offer.comingSoon then
-                offers[offer.name]={key=offer.key, price=offer.price, stock=offer.stock}
+                offers[offer.name]={key=offer.key,price=offer.price,stock=offer.stock}
                 values[#values+1]=offer.name
             end
         end
-        table.sort(values)
-        dropdown:Refresh(values)
-        report("Loaded " .. #values .. " gem offers. Select an item before enabling.")
+        table.sort(values);dropdown:Refresh(values)
+        paragraphSet(status,"Store status","Loaded " .. #values .. " gem offers. Select one before enabling.")
     end)})
-    toggle=tab:Toggle({Title="Auto buy", Value=false, Callback=function(value)
-        if not value then enabled=false; report(busy and "Stopping after pending request settles" or "Off"); return end
-        if busy then stop("A request is still settling. Wait before restarting."); return end
-        if not App.runtime then stop("Connect to the game first."); return end
-        bought=0; enabled=true; report("Armed for " .. selected)
-        if not workerStarted then workerStarted=true; task.spawn(worker) end
-    end})
-    worker=function()
-        while App.alive do
-            if enabled and not busy then
-                local offer=offers[selected]
-                local r=App.runtime
-                local stock=Workspace:GetAttribute("StockLeft_" .. offer.key)
-                local seconds=86400-(Workspace:GetServerTimeNow()+25200)%86400
-                if not r or pickerOpen(r) then report("Waiting for a connected world")
-                elseif offer.stock and type(stock)=="number" and stock<=0 then
-                    report((stock==-1 and "Offer unavailable" or "Waiting for stock") .. "; next reset in " .. math.ceil(seconds/60) .. " minutes")
-                elseif App.pending>0 then report("Waiting for current game request")
-                else
-                    busy=true
-                    local nextDelay=0.1
-                    local ok, issue=pcall(function()
-                        local gems=bounded(r.world.call, App.config.options.actionTimeout, nil, "GetGems")
-                        assert(type(gems)=="number", "Cannot read gem balance")
-                        if not enabled or not App.alive then return end
-                        assert(App.runtime==r, "World changed; re-arm after reconnecting")
-                        if gems<offer.price then nextDelay=5; report("Waiting for gems: " .. gems .. "/" .. offer.price); return end
-                        report("Buying " .. selected .. (stock==nil and " (stock unknown; checking with server)..." or "..."))
-                        local accepted, result=bounded(r.world.call, App.config.options.actionTimeout, nil, "BuyItem", offer.key)
-                        assert(accepted==true and type(result)=="table", type(result)=="string" and result or "Unconfirmed purchase; inspect inventory before restarting")
-                        bought=bought+1
-                        if bought>=quantity then stop("Target reached") else report("Purchase confirmed") end
-                    end)
-                    busy=false
-                    if ok and nextDelay>0.1 then task.wait(nextDelay) end
-                    if not ok and App.alive then stop("Stopped: " .. tostring(issue) .. ". Check inventory before re-arming.") end
-                end
-            end
-            task.wait(enabled and 0.1 or 1)
+    toggle=tab:Toggle({Title="Auto buy",Value=false,Callback=function(value)
+        if updating then return end
+        if not value then api.stop(api.busy and "Off; pending request is still settling." or "Off.");return end
+        local ok,issue=pcall(api.arm,offers[selected],quantity)
+        if not ok then
+            paragraphSet(status,"Store status",tostring(issue));notify(tostring(issue))
+            updating=true;toggle:Set(false);updating=false
+            return
         end
-    end
+        if not workerStarted then
+            workerStarted=true
+            task.spawn(function()
+                while App.alive do
+                    api.tick()
+                    if api.inventoryDirty and not api.enabled and not api.busy and App.pending==0 and not App.job then
+                        api.inventoryDirty=false
+                        local synced,issue=pcall(refreshInventory)
+                        if not synced then paragraphSet(history,"Store inventory sync",tostring(issue)) end
+                    end
+                    task.wait(api.enabled and 0.1 or 1)
+                end
+            end)
+        end
+    end})
+    tab:Button({Title="Check Store connection (no purchase)",Callback=function()
+        task.spawn(function()
+            local ok,issue=pcall(api.check)
+            if not ok then paragraphSet(status,"Store status",tostring(issue));notify(tostring(issue)) end
+        end)
+    end})
+    tab:Button({Title="Show Store attempt history",Callback=showHistory})
+    tab:Button({Title="Copy Store attempt history",Callback=function()
+        local ok,text=showHistory()
+        local copy=setclipboard or toclipboard
+        if ok and type(copy)=="function" then copy(text);notify("Store history copied.")
+        elseif ok then notify("Clipboard unavailable; history is shown above.") end
+    end})
+    tab:Button({Title="Clear unconfirmed purchase after checking inventory",Desc="Use only after checking calendar count and gems. Clearing allows another purchase; it cannot undo an earlier purchase.",Callback=function()
+        local ok,issue=pcall(api.clearPending)
+        if not ok then notify(tostring(issue)) end
+    end})
+    local ok,issue=pcall(api.load)
+    paragraphSet(history,"Last Store error",ok and (api.lastError or "No saved Store errors.") or tostring(issue))
+end)()
+-- Recycler controls deliberately reset to Off on reload; progress is account scoped.
+;(function()
+    local tab = window:Tab({Title = "Recycle Locks", Icon = "recycle"})
+    local amount = 1
+    tab:Paragraph({Title = "DL to WL to gems", Desc = "Consumes the entered number of backpack DL: convert 1 DL to 100 WL, recycle those 100 WL, repeat. Existing WL and BGL are preserved. At 50 gems/WL, 30 DL yields 150,000 gems. Actual payout is set by the server. Recycling permanently destroys the WL. Keep Auto Buy and farming off."})
+    local status = tab:Paragraph({Title = "Recycle progress", Desc = App.recycle.status})
+    App.recycle.onStatus = function(text) paragraphSet(status, "Recycle progress", text) end
+    tab:Input({Title = "DL amount to recycle", Value = "1", Callback = function(value)
+        if App.job == "recycle" then notify("Stop recycling before changing the amount."); return end
+        local n = tonumber(value)
+        if not n or n ~= math.floor(n) or n < 1 or n > 200 then notify("DL amount must be an integer from 1 to 200."); return end
+        amount = n
+    end})
+    App.runToggles.recycle = tab:Toggle({Title = "Auto recycle DL as WL", Value = false, Callback = function(value)
+        if App.syncingRunToggles then return end
+        if not value then if App.job == "recycle" then App:stop() end; return end
+        local ok, issue = pcall(App.recycle.start, amount)
+        if not ok then notify(tostring(issue)); syncRunToggles() end
+    end})
+    tab:Button({Title = "Show saved recycle progress", Callback = function()
+        local ok, s = pcall(App.recycle.progress)
+        if not ok then notify(tostring(s)); return end
+        if s then
+            paragraphSet(status, "Recycle progress", "Saved target: " .. s.targetDL .. " DL; converted: " .. s.convertedDL
+                .. "; WL recycled: " .. s.recycledWL .. "; measured gems: " .. s.gems
+                .. (s.pending and "\nAn operation is unconfirmed. Resuming checks it without resending." or "")
+                .. "\nTo resume, enter the same saved DL target and enable the toggle.")
+        else paragraphSet(status, "Recycle progress", "No saved recycle run.") end
+    end})
+    tab:Button({Title = "Clear stopped progress after checking inventory", Desc = "For abandoning a stopped run. Check backpack and gems first, especially after an unconfirmed request. This clears progress only; it does not restore recycled locks. A new target means additional DL.", Callback = function()
+        local ok, issue = pcall(App.recycle.clear)
+        if not ok then notify(tostring(issue)) end
+    end})
 end)()
 ui.log = settingsTab:Paragraph({ Title = "Recent activity", Desc = "Ready." })
 installAntiAFK()
