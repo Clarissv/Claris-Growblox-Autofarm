@@ -1,7 +1,7 @@
 -- Built by build.mjs. Use the generated loader.lua in Delta.
 local Core = __CLARIS_CORE__
 local Navigation = __CLARIS_NAV__
-local VERSION = "0.1.48"
+local VERSION = "0.1.49"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -3957,6 +3957,7 @@ function App:destroy()
 end
 local function start(mode, saved)
     idle()
+    assert(not App.autoBuyEnabled, "Turn Auto Buy off before starting farming.")
     local r = runtime()
     if r.farmingDeferred and (mode == "pnb" or mode == "plant" or mode == "rotation") then
         setStatus("Connecting " .. (mode == "pnb" and "Place & Break" or "Planting") .. " hooks...")
@@ -4983,14 +4984,16 @@ App.store = (function()
         api.status=text
         if api.onStatus then pcall(api.onStatus, text) end
     end
-    local function log(text)
+    local function log(text, skipSave)
         local line=os.date("%Y-%m-%d %H:%M:%S") .. " | " .. text
         table.insert(api.history,1,line)
         while #api.history>60 do table.remove(api.history) end
         table.insert(App.logs,1,"Store: " .. line)
         while #App.logs>30 do table.remove(App.logs) end
-        local ok, issue=pcall(persist)
-        api.historyError=not ok and tostring(issue) or nil
+        if not skipSave then
+            local ok, issue=pcall(persist)
+            api.historyError=not ok and tostring(issue) or nil
+        end
     end
     function api.stop(text, failure)
         api.enabled, App.autoBuyEnabled=false,false
@@ -5012,18 +5015,24 @@ App.store = (function()
     function api.arm(offer, quantity)
         api.load()
         assert(App.alive and not App.configuring and not api.busy and App.pending==0, "Wait for the current game request to settle.")
-        assert(App.job~="recycle", "Stop lock recycling before enabling Auto Buy.")
+        assert(not App.job, "Stop farming and lock recycling before enabling Auto Buy.")
         assert(not api.pending, "A previous purchase is unconfirmed. Inspect inventory and Store history before clearing it.")
         assert(type(offer)=="table" and type(offer.key)=="string" and type(offer.price)=="number", "Invalid Store offer.")
         assert(type(quantity)=="number" and quantity==math.floor(quantity) and quantity>=1 and quantity<=100,
             "Quantity must be an integer from 1 to 100.")
         assert(connected(App.runtime), "Connect to a world first.")
+        assert(not api.enabled,"Auto Buy is already armed.")
+        local _,ready=api.check(offer)
+        assert(ready.gems>=ready.price,"Not enough gems to arm Auto Buy: " .. ready.gems .. "/" .. ready.price)
+        assert(type(ready.capacity)=="number" and (ready.used<ready.capacity
+            or offer.key=="growblox_calendar" and ready.calendars>0 and ready.calendars<200),
+            "Free a backpack slot before arming Auto Buy.")
         api.offer, api.quantity, api.bought, api.attempts=offer,quantity,0,0
         api.enabled, App.autoBuyEnabled=true,true
         sessionRuntime=App.runtime
-        nextAt,balanceAt,balance=0,-math.huge,nil
+        nextAt,balanceAt,balance=0,os.clock(),ready.gems
         log("Armed " .. offer.key .. "; target=" .. quantity .. "; prior error=" .. tostring(api.lastError))
-        display("Armed. Checking gem balance before the restock...")
+        display("Armed. Readiness verified; gems and backpack space are ready.")
     end
     local function rejected(message)
         local text=tostring(message or "Server refused without a reason")
@@ -5056,7 +5065,9 @@ App.store = (function()
         end
         local cost=price(offer)
         -- Warm the balance while waiting. A known sufficient balance needs no pre-purchase RPC at midnight.
-        if balance==nil or not due and os.clock()-balanceAt>=30 or balance and balance<cost and os.clock()-balanceAt>=5 then
+        local nearReset=offer.key=="growblox_calendar" and elapsed>=86340
+        if balance==nil or not due and not nearReset and os.clock()-balanceAt>=30
+            or balance and balance<cost and os.clock()-balanceAt>=5 then
             local result=table.pack(pcall(bounded,r.world.call,App.config.options.actionTimeout,nil,"GetGems"))
             if not result[1] or type(result[2])~="number" then
                 nextAt=os.clock()+5
@@ -5081,7 +5092,7 @@ App.store = (function()
         api.pending={key=offer.key, serverTime=now, beforeGems=balance, attempt=api.attempts}
         persist() -- A lost reply stays unconfirmed across re-arm/reload; never blindly retry it.
         log("BuyItem attempt=" .. api.attempts .. "; key=" .. offer.key .. "; stock=" .. tostring(stock)
-            .. "; serverTime=" .. now .. "; gems=" .. balance .. "; resetWindow=" .. tostring(resetWindow))
+            .. "; serverTime=" .. now .. "; gems=" .. balance .. "; resetWindow=" .. tostring(resetWindow),true)
         display("Buying " .. offer.key .. " (attempt " .. api.attempts .. ")...")
         local accepted,result=bounded(r.world.call,App.config.options.actionTimeout,nil,"BuyItem",offer.key)
         if accepted==false then
@@ -5096,6 +5107,25 @@ App.store = (function()
             return
         end
         assert(accepted==true and type(result)=="table", "Unconfirmed purchase reply; inspect inventory before clearing the saved attempt.")
+        assert(type(result.items)=="table" and (result.remove==nil or type(result.remove)=="table"),
+            "Malformed purchase item reply; inspect inventory before clearing the saved attempt.")
+        local function validPairs(items)
+            for _,item in pairs(items) do
+                assert(type(item)=="table" and type(item[1])=="number" and item[1]==math.floor(item[1])
+                    and item[1]>=0 and item[1]<=65535 and type(item[2])=="number"
+                    and item[2]==math.floor(item[2]) and item[2]>0 and item[2]<=65535,
+                    "Malformed purchase item pair; inspect inventory before clearing the saved attempt.")
+            end
+        end
+        validPairs(result.items);validPairs(result.remove or {})
+        assert(type(r.inventory.add)=="function" and type(r.inventory.remove)=="function",
+            "Backpack update hooks unavailable after purchase; inspect inventory before clearing the saved attempt.")
+        -- Match the native Store hook so purchased items are visible during an armed multi-buy session.
+        for _,item in pairs(result.remove or {}) do r.inventory:remove(item[1],item[2]) end
+        for _,item in pairs(result.items) do r.inventory:add(item[1],item[2]) end
+        if type(result.slots)=="number" and result.slots>0 and result.slots==math.floor(result.slots) then
+            r.inventory.capacity=result.slots
+        end
         api.pending=nil
         api.bought=api.bought+1
         balance=type(result.gems)=="number" and result.gems or math.max(0,balance-cost)
@@ -5114,11 +5144,16 @@ App.store = (function()
         api.busy=false
         if not ok then api.stop("Stopped: " .. tostring(issue) .. (api.pending and " | Purchase outcome unknown; inspect inventory." or ""),true) end
     end
-    local function check()
+    local function check(offer)
+        offer=offer or {key="growblox_calendar",price=85000}
         assert(not api.enabled and not api.busy,"Turn Auto Buy off before checking the Store.")
         api.load()
         local r=App.runtime
         assert(connected(r),"Connect to a world first.")
+        assert(type(r.inventory)=="table" and type(r.inventory.add)=="function" and type(r.inventory.remove)=="function",
+            "Reconnect: backpack update hooks are unavailable.")
+        persist() -- Verify the purchase journal can be written before declaring readiness.
+        api.historyError=nil
         local gems=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetGems")
         assert(type(gems)=="number","GetGems did not return a numeric balance.")
         local bag=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetInventory")
@@ -5132,7 +5167,7 @@ App.store = (function()
         end
         local now=Workspace:GetServerTimeNow()
         local stock=Workspace:GetAttribute("StockLeft_growblox_calendar")
-        local cost=price({key="growblox_calendar",price=85000})
+        local cost=price(offer)
         local text="Read-only Store check passed; no purchase sent. Server time=" .. now
             .. "; calendar stock=" .. tostring(stock) .. "; gems=" .. gems .. "; price=" .. cost
             .. "; calendars=" .. calendars .. "; backpack=" .. used .. "/" .. tostring(bag.capacity)
@@ -5142,15 +5177,15 @@ App.store = (function()
         end
         text=text .. " | Buying permission and live restock remain untested."
         log(text);display(text)
-        return text
+        return text,{gems=gems,price=cost,used=used,capacity=bag.capacity,calendars=calendars}
     end
-    function api.check()
+    function api.check(offer)
         idle()
         App.configuring=true
-        local ok,result=pcall(check)
+        local ok,result,info=pcall(check,offer)
         App.configuring=false
         if not ok then error(result,0) end
-        return result
+        return result,info
     end
     function api.diagnostics()
         api.load()
@@ -6082,7 +6117,7 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
         paragraphSet(status,"Store status",text .. "\nConfirmed purchases: " .. api.bought .. "/" .. api.quantity)
         paragraphSet(history,"Last Store error",api.lastError or "No errors recorded.")
         if toggle and toggle.Value~=api.enabled then
-            updating=true;pcall(function()toggle:Set(api.enabled)end);updating=false
+            updating=true;pcall(function()toggle:Set(api.enabled, false, false)end);updating=false
         end
     end
     local function showHistory()
@@ -6090,7 +6125,7 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
         paragraphSet(history,"Store attempt history",ok and text or tostring(text))
         return ok,text
     end
-    tab:Paragraph({Title="Buy with gems",Desc="Choose the number of store purchases. Calendar waits for stock and server midnight GMT+7; during the first two minutes after reset it checks purchases even if stock replication is stale. Sold-out and temporary server refusals keep it armed. Unknown purchase outcomes stop to avoid duplicates. Store UI can stay closed. Settings reset on reload; history is saved. Buying first is not guaranteed."})
+    tab:Paragraph({Title="Buy with gems",Desc="Stop farming, choose an item and quantity, then enable Auto buy. Calendar waits for stock and 00:00 GMT+7 using server time. The native Store can stay closed. Status shows confirmed purchases; error history is saved."})
     dropdown=tab:Dropdown({Title="Store item",Values={"Growblox Calendar"},Value=selected,SearchBarEnabled=true,Callback=function(value)
         if api.enabled or api.busy then notify("Turn Auto Buy off and wait before changing the item.");return end
         if offers[value] then selected=value end
@@ -6132,7 +6167,7 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
         local ok,issue=pcall(api.arm,offers[selected],quantity)
         if not ok then
             paragraphSet(status,"Store status",tostring(issue));notify(tostring(issue))
-            updating=true;toggle:Set(false);updating=false
+            updating=true;toggle:Set(false, false, false);updating=false
             return
         end
         if not workerStarted then

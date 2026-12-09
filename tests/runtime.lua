@@ -5289,9 +5289,9 @@ local function actualUIFixture(withCatalog)
     local tab = {}
     local function control(props)
         local c = {Value = props.Value, Values = props.Values or {}, Props = props, refreshes = 0, maxRows = 0}
-        function c:Set(value)
+        function c:Set(value, isCallback)
             self.Value = value
-            if props.Callback then props.Callback(value) end
+            if props.Callback and isCallback ~= false then props.Callback(value) end
         end
         function c:Refresh(values)
             self.Values, self.refreshes = values, self.refreshes + 1
@@ -8105,15 +8105,23 @@ do
         f.app.job,f.app.jobToken=nil,nil
         f.store=f.app.store
         f.offer={key="growblox_calendar",price=85000,stock=100}
+        f.app.runtime.items[15822]={name="Growblox Calendar"}
+        f.calendarCount,f.bagCapacity=0,54
         f.stock,f.serverTime,f.gems,f.gemChecks,f.buys=0,86400*21000-25200+500,300000,0,0
         f.services.Workspace.GetAttribute=function(_,key) assert(key=="StockLeft_growblox_calendar");return f.stock end
         f.services.Workspace.GetServerTimeNow=function()return f.serverTime+os.clock()end
         f.server=function(method,key)
             if method=="GetGems" then f.gemChecks=f.gemChecks+1; if f.gemFault then error("gem service unavailable") end;return f.gems end
+            if method=="GetInventory" then
+                local slots={{18,1}}
+                if f.calendarCount>0 then slots[#slots+1]={15822,f.calendarCount} end
+                return {slots=slots,capacity=f.bagCapacity}
+            end
             assert(method=="BuyItem" and key=="growblox_calendar")
             f.buys=f.buys+1
             if f.buy then return f.buy() end
             f.gems=f.gems-85000
+            f.calendarCount=f.calendarCount+1
             return true,{items={{15822,1}},gems=f.gems}
         end
         return f
@@ -8160,10 +8168,11 @@ do
 
     test("Read-only gem check failures keep the buyer armed and send no purchase",function()
         local f=storeFixture()
-        f.stock,f.gemFault=100,true
-        f.store.arm(f.offer,1);f.store.tick()
+        f.store.arm(f.offer,1)
+        f.gemFault=true
+        task.wait(30.1);f.store.tick()
         assert(f.store.enabled and f.buys==0 and not f.store.pending)
-        f.gemFault=false;task.wait(5.1);f.store.tick()
+        f.gemFault,f.stock=false,100;task.wait(5.1);f.store.tick()
         assert(f.buys==1 and f.store.bought==1)
     end)
 
@@ -8228,8 +8237,9 @@ do
 
     test("Stock polling exceptions are caught and saved instead of silently losing the worker",function()
         local f=storeFixture()
+        f.store.arm(f.offer,1)
         f.services.Workspace.GetAttribute=function()error("stock read failed")end
-        f.store.arm(f.offer,1);f.store.tick()
+        f.store.tick()
         assert(not f.store.enabled and f.store.lastError:find("stock read failed",1,true))
         assert(f.store.diagnostics():find("stock read failed",1,true))
     end)
@@ -8242,9 +8252,10 @@ do
 
     test("Native Store price overrides are checked before buying",function()
         local f=storeFixture()
+        f.store.arm(f.offer,1)
         local key=f.services.HttpService:JSONEncode({growblox_calendar=350000})
         f.services.ReplicatedStorage.GetAttribute=function(_,name)if name=="StorePrices" then return key end;return "session-registry"end
-        f.stock=100;f.store.arm(f.offer,1);f.store.tick()
+        f.stock=100;f.store.tick()
         assert(f.buys==0 and f.store.enabled and f.store.price==350000)
     end)
 
@@ -8277,6 +8288,11 @@ do
         end
         app.runtime.items[15822]={name="Growblox Calendar"}
         local toggle=controls["Auto buy"]
+        -- Preflight RPCs complete inline; the perpetual worker remains scheduled.
+        f.spawn=function(fn,...)
+            if app.configuring then return fn(...) end
+            workers[#workers+1]=fn
+        end
         toggle:Set(true)
         local worker=workers[#workers]
         -- The real perpetual worker owns this coroutine; individual RPC tasks run inline.
@@ -8295,6 +8311,117 @@ do
         assert(app.store.lastError:find("Sold out",1,true))
         assert(controls["Store status"].Desc:find("1/1",1,true))
         app.alive=false
+    end)
+
+    test("Missing backpack update hooks reject arming before server requests",function()
+        for _,method in ipairs({"add","remove"}) do
+            local f=storeFixture()
+            f.inventory[method]=nil
+            local ok=pcall(f.store.arm,f.offer,1)
+            assert(not ok and not f.store.enabled)
+            assert(f.buys==0 and f.gemChecks==0,"Missing inventory." .. method .. " must fail before server requests")
+        end
+    end)
+
+    test("Deferred WindUI toggle callbacks do not disarm Auto Buy during readiness",function()
+        local f,app,controls,workers=actualUIFixture()
+        local toggle,callbacks=controls["Auto buy"],{}
+        function toggle:Set(value,isCallback)
+            self.Value=value
+            if isCallback~=false then callbacks[#callbacks+1]=function()self.Props.Callback(value)end end
+        end
+        app.runtime.world.call=function(method)
+            if method=="GetGems" then return 300000 end
+            if method=="GetInventory" then return {slots={{15822,1}},capacity=54} end
+            error("No purchase should be sent before the worker runs")
+        end
+        f.services.Workspace.GetAttribute=function()return 0 end
+        f.services.Workspace.GetServerTimeNow=function()return 86400*21001-25200-500 end
+        f.spawn=function(fn,...)
+            if app.configuring then return fn(...) end
+            workers[#workers+1]=fn
+        end
+        toggle:Set(true)
+        assert(#callbacks==1)
+        table.remove(callbacks,1)()
+        assert(app.store.enabled and app.autoBuyEnabled and toggle.Value)
+        assert(#callbacks==0,"Programmatic readiness toggle updates must not queue callbacks")
+        app.store.stop("Test complete")
+        assert(not toggle.Value and #callbacks==0,"Programmatic stop must not queue callbacks")
+        app.alive=false
+    end)
+
+    test("Arming refuses inadequate initial gems before waiting overnight",function()
+        local f=storeFixture()
+        f.gems=84000
+        rejects(function()f.store.arm(f.offer,1)end)
+        assert(not f.store.enabled and f.buys==0)
+    end)
+
+    test("Arming refuses a full backpack without space for a calendar",function()
+        local f=storeFixture()
+        f.bagCapacity=1
+        rejects(function()f.store.arm(f.offer,1)end)
+        assert(not f.store.enabled and f.buys==0)
+    end)
+
+    test("Arming refuses a farming job without buying or changing that job",function()
+        local f=storeFixture()
+        f.app.job,f.app.jobToken="pnb",f.app.token
+        rejects(function()f.store.arm(f.offer,1)end)
+        assert(not f.store.enabled and f.buys==0 and f.app.job=="pnb")
+    end)
+
+    test("Unwritable purchase journal refuses arming before a purchase",function()
+        local f=storeFixture()
+        local nativeWrite=writefile
+        writefile=function()error("journal write denied")end
+        local ok,issue=pcall(f.store.arm,f.offer,1)
+        writefile=nativeWrite
+        assert(not ok and not f.store.enabled and f.buys==0,tostring(issue))
+    end)
+
+    test("The final minute before server midnight uses cached balance instead of another read",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        local checks=f.gemChecks
+        task.wait(30.1)
+        f.serverTime=86400*21001-25200-45-os.clock()
+        f.store.tick()
+        assert(f.gemChecks==checks and f.buys==0 and f.store.enabled)
+        f.serverTime=86400*21001-25200-os.clock()
+        f.store.tick()
+        assert(f.gemChecks==checks and f.buys==1 and f.store.bought==1)
+    end)
+
+    test("Confirmed purchases update local inventory while the remaining target stays armed",function()
+        local f=storeFixture()
+        f.stock=100
+        f.store.arm(f.offer,10);f.store.tick()
+        assert(f.store.enabled and f.store.bought==1 and f.inventory:count(15822)==1)
+        task.wait(0.2);f.store.tick()
+        assert(f.store.enabled and f.store.bought==2 and f.inventory:count(15822)==2)
+    end)
+
+    test("An armed Store buyer prevents a farming job from starting",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        rejects(function()f.hooks.start("pnb")end)
+        assert(f.store.enabled and f.app.job==nil and f.buys==0)
+    end)
+
+    test("Spray preflight uses its selected price rather than the calendar price",function()
+        local f=storeFixture()
+        f.gems=500
+        f.store.arm({key="grow_spray",price=200},1)
+        assert(f.store.enabled and f.gemChecks==1 and f.buys==0)
+    end)
+
+    test("A success reply without an item list stays unconfirmed and is not retried",function()
+        local f=storeFixture()
+        f.stock=100;f.buy=function()return true,{gems=215000}end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(not f.store.enabled and f.store.pending and f.store.bought==0 and f.buys==1)
     end)
 
     test("Store diagnostics UI shows and copies the saved error after re-arming",function()

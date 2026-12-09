@@ -1,9 +1,9 @@
 {
-  "version": "0.1.48",
-  "revision": "356a48ddd5ecb3526197",
-  "base": "https://raw.githubusercontent.com/Clarissv/Claris-Growblox-Autofarm/main/releases/356a48ddd5ecb3526197/",
+  "version": "0.1.49",
+  "revision": "e1c0bdde85d9ba9c55ba",
+  "base": "https://raw.githubusercontent.com/Clarissv/Claris-Growblox-Autofarm/main/releases/e1c0bdde85d9ba9c55ba/",
   "files": {
-    "main.lua": "c4c1c21f39d482ebda627fd854420bd17661815bcd82c3a23f0c0985b546a31a",
+    "main.lua": "c0169710c46b0892804dd01d36c3b9efda0e47b4925adee5a4d9f628a2fe9857",
     "vendor/WindUI.lua": "e29ebad6907d6293731d1de042d6aec4a9428fcddbed8a8f19ef5f4ce05c6d05",
     "vendor/WindUI.LICENSE": "44d844d76e61f8a2ce40cba22d1962d65153c8f140d94d52eb2cbad3c25f6020"
   }
