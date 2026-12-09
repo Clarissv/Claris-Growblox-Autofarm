@@ -587,4 +587,16 @@ test("Older configs default to Botting disabled and both map FPS options remain 
     assert(imported.options.fpsHideWorld and not imported.options.fpsGreyMap)
 end)
 
+test("Batch PNB is opt-in, portable, and bounds ten cells above the center", function()
+    local c = setup()
+    assert(not Core.validate(c).options.pnbBatch)
+    c.options.pnbBatch = true
+    assert(Core.validate(c).options.pnbBatch)
+    local grid = Core.grid(c.points.pnb, true)
+    assert(#grid == 10 and grid[1].x == 8 and grid[1].y == 6 and grid[10].x == 12 and grid[10].y == 7)
+    assert(#Core.grid(c.points.pnb) == 1)
+    rejects(function() Core.grid({x=1,y=8}, true) end, "world edge")
+    c.options.pnbBatch = "yes"
+    rejects(function() Core.validate(c) end, "pnbBatch")
+end)
 return string.format("%d configuration/layout/storage tests passed", passed)

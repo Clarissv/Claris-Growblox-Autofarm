@@ -1,7 +1,7 @@
 -- Built by build.mjs. Use the generated loader.lua in Delta.
 local Core = __CLARIS_CORE__
 local Navigation = __CLARIS_NAV__
-local VERSION = "0.1.43"
+local VERSION = "0.1.46"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1579,7 +1579,7 @@ local function takeDropBatch(anchor, targets, attempts, retryAt, eligible, token
     return results
 end
 
-local function collectDrops(anchor, blockId, seedId, token)
+local function collectDrops(anchor, blockId, seedId, token, batch)
     pause(App.config.options.collectDelay, token)
     return withoutPickups(function()
         local r = worldCheck(anchor.world, token)
@@ -1594,8 +1594,8 @@ local function collectDrops(anchor, blockId, seedId, token)
                 and type(drop.n) == "number" and drop.n > 0 and not drop.taking
                 and (drop.id == 112 or drop.id == blockId or drop.id == seedId)
                 and type(drop.x) == "number" and type(drop.y) == "number"
-                and math.abs(drop.x - (anchor.x + 0.5)) <= 1.25
-                and drop.y >= anchor.y - 1.5 and drop.y <= anchor.y + 1.25
+                and math.abs(drop.x - (anchor.x + 0.5)) <= (batch and 2.75 or 1.25)
+                and drop.y >= anchor.y - (batch and 2.5 or 1.5) and drop.y <= anchor.y + 1.25
         end
         local function updateGems()
             if gemsTaken > 0 and r.gemHud then
@@ -2527,6 +2527,70 @@ local function runHarvest(token)
     end) end)
 end
 
+App.runPNBBatch = function(grid, blockId, token)
+    return withoutPickups(function()
+        local anchor = App.config.points.pnb
+        local r = worldCheck(anchor.world, token)
+        assertPNBPosition()
+        local before = refreshInventory(token)[blockId] or 0
+        local placed, active, lastPlaced = 0, {}, nil
+        for _, cell in ipairs(grid) do
+            local id, state = tileAt(cell.x, cell.y), position()
+            assert(id == 0 or id == blockId, "Clear other blocks from the 5x2 grid before starting.")
+            assert(math.abs(cell.x + 0.5 - state.x) <= 2.5 and math.abs(cell.y + 0.5 - (state.y - 0.475)) <= 2.5,
+                "The 5x2 grid is outside native hit reach. Stand at the saved center.")
+            if id == 0 then assert(r.handlers.canPlace(r.items[blockId], cell.x, cell.y),
+                "Cannot place across the 5x2 grid. Clear it and check build access.") end
+        end
+        for _, cell in ipairs(grid) do
+            worldCheck(anchor.world, token); assertPNBPosition()
+            if tileAt(cell.x, cell.y) == 0 and placed < before then
+                r.handlers.setTile("fg", cell.x, cell.y, blockId, false, (position().facing or 1) < 0)
+                r.inventory:remove(blockId, 1)
+                placed, lastPlaced = placed + 1, os.clock()
+                App.lastPlacement = {x=cell.x, y=cell.y, world=anchor.world, grid=r.world.fg, at=lastPlaced}
+                pause(App.config.options.placeDelay, token)
+            end
+            if tileAt(cell.x, cell.y) == blockId then active[#active+1] = cell end
+        end
+        local deadline = os.clock() + App.config.options.actionTimeout
+        repeat
+            local after = refreshInventory(token)[blockId] or 0
+            assert(after <= before and after >= before - placed, "Unexpected inventory change during batch placement.")
+            if after == before - placed then break end
+            assert(os.clock() < deadline, "Server did not confirm every batch placement; inspect the grid before resuming.")
+            pause(0.05, token)
+        until false
+        if lastPlaced then pause(math.max(0, 0.32 - (os.clock() - lastPlaced)), token) end
+        deadline = os.clock() + App.config.options.actionTimeout
+            + #active * (r.items[blockId].hits or 1) * App.config.options.punchDelay
+        while true do
+            local remaining = 0
+            for _, cell in ipairs(active) do
+                worldCheck(anchor.world, token); assertPNBPosition()
+                local id = tileAt(cell.x, cell.y)
+                assert(id == 0 or id == blockId, "Another block appeared during batch breaking.")
+                if id == blockId then
+                    remaining = remaining + 1
+                    assert(os.clock() < deadline, "Batch breaking timed out. Check reach and server acceptance.")
+                    r.handlers.hit(cell.x, cell.y)
+                    pause(App.config.options.punchDelay, token)
+                end
+            end
+            if remaining == 0 then break end
+        end
+        local settleAt = os.clock() + math.max(0.18, App.config.options.punchDelay)
+        repeat
+            worldCheck(anchor.world, token); assertPNBPosition()
+            for _, cell in ipairs(active) do
+                assert(tileAt(cell.x, cell.y) == 0, "Server corrected a batch break. Inspect the grid before resuming.")
+            end
+            pause(0.03, token)
+        until os.clock() >= settleAt
+        App.stats.broken = App.stats.broken + #active
+    end)
+end
+
 local function runPNB(token, shouldYield)
     Core.checkSetup(App.config, "pnb", runtime().items)
     local p = App.config.points
@@ -2534,10 +2598,10 @@ local function runPNB(token, shouldYield)
     local seedId = Core.seedId(runtime().items, blockId)
     worldCheck(p.pnb.world, token)
     moveToPoint(p.pnb, token)
-    local grid = Core.grid(p.pnb)
+    local grid = Core.grid(p.pnb, App.config.options.pnbBatch)
     for _, point in ipairs(grid) do
         local id = tileAt(point.x, point.y)
-        assert(id == 0 or id == blockId, "Clear the tile directly above the PNB spot before starting.")
+        assert(id == 0 or id == blockId, "Clear other blocks from the selected PNB grid before starting.")
     end
     storageCount(p.blockBox, blockId)
     storageCount(p.seedBox, seedId)
@@ -2557,13 +2621,13 @@ local function runPNB(token, shouldYield)
         -- Yield only between complete place/break/pickup iterations. An existing
         -- block from an interrupted iteration must be settled before travel.
         if not existing and shouldYield and shouldYield() then
-            collectDrops(p.pnb, blockId, seedId, token)
+            collectDrops(p.pnb, blockId, seedId, token, App.config.options.pnbBatch)
             return false
         end
         if count(blockId) == 0 and not existing then
             -- An interrupted final iteration may have left its block or seed
             -- drops beside the spot. Claim them before declaring supply empty.
-            collectDrops(p.pnb, blockId, seedId, token)
+            collectDrops(p.pnb, blockId, seedId, token, App.config.options.pnbBatch)
             if count(blockId) == 0 then
                 setStatus("Refilling blocks from the right storage box...")
                 local taken = withdraw(p.blockBox, blockId, token)
@@ -2575,9 +2639,13 @@ local function runPNB(token, shouldYield)
             end
         end
         if not existing and shouldYield and shouldYield() then
-            collectDrops(p.pnb, blockId, seedId, token)
+            collectDrops(p.pnb, blockId, seedId, token, App.config.options.pnbBatch)
             return false
         end
+        if App.config.options.pnbBatch then
+            setStatus("Placing and breaking a 5x2 batch...")
+            App.runPNBBatch(grid, blockId, token)
+        else
         setStatus("Placing one " .. runtime().items[blockId].name .. " directly above the player...")
         for _, point in ipairs(grid) do
             local id = tileAt(point.x, point.y)
@@ -2588,8 +2656,9 @@ local function runPNB(token, shouldYield)
         for _, point in ipairs(grid) do
             if tileAt(point.x, point.y) == blockId then breakTile(point, blockId, token) end
         end
+        end
         setStatus("Collecting gems, seeds, and returned blocks...")
-        collectDrops(p.pnb, blockId, seedId, token)
+        collectDrops(p.pnb, blockId, seedId, token, App.config.options.pnbBatch)
     end
 end
 
@@ -3687,13 +3756,13 @@ local function runRotation(token, saved)
                     takeControls()
                     refreshInventory(token)
                     local hasWork = count(id) > 0 or storageCount(p.blockBox,id) > 0
-                    for _, point in ipairs(Core.grid(p.pnb)) do
+                    for _, point in ipairs(Core.grid(p.pnb, App.config.options.pnbBatch)) do
                         if tileAt(point.x,point.y) ~= 0 then hasWork = true end
                     end
                     for _, drop in pairs(runtime().world.dropList()) do
                         if not drop.display and (drop.id == id or drop.id == seedId or drop.id == 112) and (drop.n or 0) > 0
-                            and math.abs(drop.x-(p.pnb.x+0.5)) <= 1.25
-                            and drop.y >= p.pnb.y-1.5 and drop.y <= p.pnb.y+1.25 then hasWork = true end
+                            and math.abs(drop.x-(p.pnb.x+0.5)) <= (App.config.options.pnbBatch and 2.75 or 1.25)
+                            and drop.y >= p.pnb.y-(App.config.options.pnbBatch and 2.5 or 1.5) and drop.y <= p.pnb.y+1.25 then hasWork = true end
                     end
                     if hasWork then state.pnbEmpty, state.emptyChecks = false, {} end
                     if state.phase == "waitPNB" then
@@ -4526,7 +4595,7 @@ do
                 and (drop.id == 112 or drop.id == blockId or includeSeeds and drop.id == seedId)
                 and os.clock() >= (collectDeferred[drop.uid] or 0)
                 and type(drop.x) == "number" and type(drop.y) == "number"
-                and drop.y >= anchor.y - 1.5 and drop.y <= anchor.y + 1.25
+                and drop.y >= anchor.y - (batch and 2.5 or 1.5) and drop.y <= anchor.y + 1.25
         end
         local minX, maxX = anchor.x - 1.25, anchor.x + 1.75
         if fallback then
@@ -4931,6 +5000,21 @@ App.runToggles.transfer = transferTab:Toggle({ Title = "Moving Drops", Value = f
 
 local selectedProfile, profileNameInput, profileDropdown = nil, nil, nil
 local settingsControls = {}
+settingsControls.pnbBatch = pnbTab:Toggle({Title = "Experimental 5x2 batch PNB", Value = App.config.options.pnbBatch,
+    Desc = "Ten positions above the saved center: five columns, two rows. Places a batch, breaks in passes, then requests drops without walking. Leave ten cells empty. Storage trips still move. Stops on refused pickups; live server reach is unverified. Off uses one block.",
+    Callback = function(value)
+        if App.syncingUI then return end
+        if App.job or App.configuring or App.pending > 0 then
+            notify("Stop the task and wait before changing the PNB layout.")
+            App.syncingUI = true
+            settingsControls.pnbBatch:Set(App.config.options.pnbBatch)
+            App.syncingUI = false
+            return
+        end
+        App.config.options.pnbBatch = value == true
+        saveSession()
+    end})
+
 ui.harvestStatus = harvestTab:Paragraph({ Title = "Status", Desc = App.status })
 harvestTab:Paragraph({ Title = "Harvest trees and collect drops", Desc = "Start only when every tree of the selected crop in this world is fully grown. Then break trees and collect matching blocks, seeds and gems: left to right, down to the next occupied row, then right to left. Slow pickups settle before leaving reach. Blocks and seeds share the Farm Display Box; gems update your balance. Rotation defers inaccessible drops and transfers stored harvest while growing farms wait." })
 settingsControls.harvestMethod = harvestTab:Dropdown({ Title = "Harvest method", Values = {"Fist", "Dear John Tractor"},
@@ -5578,6 +5662,103 @@ settingsTab:Button({ Title = "Copy diagnostics", Callback = function()
     if clipboard then clipboard(text); notify("Diagnostics copied.") else print(text); notify("Diagnostics printed to the console.") end
 end })
 settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy() end })
+-- Store purchases are an independent, explicitly armed session task.
+;(function()
+    local tab = window:Tab({Title = "Auto Buy", Icon = "shopping-cart"})
+    local offers = { ["Growblox Calendar"] = {key="growblox_calendar", price=85000, stock=100} }
+    local selected, quantity, bought, enabled, busy = "Growblox Calendar", 1, 0, false, false
+    local status = tab:Paragraph({Title="Store status", Desc="Off. Works with the native Store closed."})
+    local toggle, dropdown, worker, workerStarted
+    local function report(text)
+        paragraphSet(status, "Store status", text .. "\nConfirmed purchases: " .. bought .. "/" .. quantity)
+    end
+    local function stop(text)
+        enabled = false
+        if toggle then pcall(function() toggle:Set(false) end) end
+        report(text)
+    end
+    tab:Paragraph({Title="Buy with gems", Desc="Quantity is the number of store purchases for this run (packs may contain multiple items). Waits for stock and enough gems; stops at the target. Works with the native Store closed. Calendar restocks at 00:00 GMT+7. Settings and toggle reset on script reload. No Robux offers."})
+    dropdown = tab:Dropdown({Title="Store item", Values={"Growblox Calendar"}, Value=selected, SearchBarEnabled=true,
+        Callback=function(value)
+            if enabled or busy then notify("Turn auto buy off and wait before changing the item."); return end
+            if offers[value] then selected=value; bought=0; report("Selected " .. selected) end
+        end})
+    tab:Input({Title="Quantity of purchases", Value="1", Callback=function(value)
+        if enabled or busy then notify("Turn auto buy off and wait before changing quantity."); return end
+        local n=tonumber(value)
+        if not n or n~=math.floor(n) or n<1 or n>100 then notify("Quantity must be an integer from 1 to 100."); return end
+        quantity=n; bought=0; report("Quantity set")
+    end})
+    tab:Button({Title="Load other gem store items", Callback=uiAction(function()
+        assert(not enabled and not busy, "Turn auto buy off first.")
+        assert(type(getgc)=="function", "Executor needs getgc.")
+        local found
+        for _, object in pairs(getgc(true)) do
+            if type(object)=="table" and type(rawget(object,"OFFERS"))=="table" then
+                for _, offer in pairs(rawget(object,"OFFERS")) do
+                    if type(offer)=="table" and rawget(offer,"key")=="growblox_calendar" and rawget(offer,"price")==85000 then
+                        found=rawget(object,"OFFERS"); break
+                    end
+                end
+            end
+            if found then break end
+        end
+        assert(found, "Store offers unavailable. Open the native Store then retry.")
+        local values={}
+        for _, offer in pairs(found) do
+            if type(offer)=="table" and type(offer.key)=="string" and type(offer.name)=="string"
+                and type(offer.price)=="number" and offer.price>0 and not offer.robux and not offer.product
+                and not offer.upgrade and not offer.comingSoon then
+                offers[offer.name]={key=offer.key, price=offer.price, stock=offer.stock}
+                values[#values+1]=offer.name
+            end
+        end
+        table.sort(values)
+        dropdown:Refresh(values)
+        report("Loaded " .. #values .. " gem offers. Select an item before enabling.")
+    end)})
+    toggle=tab:Toggle({Title="Auto buy", Value=false, Callback=function(value)
+        if not value then enabled=false; report(busy and "Stopping after pending request settles" or "Off"); return end
+        if busy then stop("A request is still settling. Wait before restarting."); return end
+        if not App.runtime then stop("Connect to the game first."); return end
+        bought=0; enabled=true; report("Armed for " .. selected)
+        if not workerStarted then workerStarted=true; task.spawn(worker) end
+    end})
+    worker=function()
+        while App.alive do
+            if enabled and not busy then
+                local offer=offers[selected]
+                local r=App.runtime
+                local stock=Workspace:GetAttribute("StockLeft_" .. offer.key)
+                local seconds=86400-(Workspace:GetServerTimeNow()+25200)%86400
+                if not r or pickerOpen(r) then report("Waiting for a connected world")
+                elseif offer.stock and type(stock)=="number" and stock<=0 then
+                    report((stock==-1 and "Offer unavailable" or "Waiting for stock") .. "; next reset in " .. math.ceil(seconds/60) .. " minutes")
+                elseif App.pending>0 then report("Waiting for current game request")
+                else
+                    busy=true
+                    local nextDelay=0.1
+                    local ok, issue=pcall(function()
+                        local gems=bounded(r.world.call, App.config.options.actionTimeout, nil, "GetGems")
+                        assert(type(gems)=="number", "Cannot read gem balance")
+                        if not enabled or not App.alive then return end
+                        assert(App.runtime==r, "World changed; re-arm after reconnecting")
+                        if gems<offer.price then nextDelay=5; report("Waiting for gems: " .. gems .. "/" .. offer.price); return end
+                        report("Buying " .. selected .. (stock==nil and " (stock unknown; checking with server)..." or "..."))
+                        local accepted, result=bounded(r.world.call, App.config.options.actionTimeout, nil, "BuyItem", offer.key)
+                        assert(accepted==true and type(result)=="table", type(result)=="string" and result or "Unconfirmed purchase; inspect inventory before restarting")
+                        bought=bought+1
+                        if bought>=quantity then stop("Target reached") else report("Purchase confirmed") end
+                    end)
+                    busy=false
+                    if ok and nextDelay>0.1 then task.wait(nextDelay) end
+                    if not ok and App.alive then stop("Stopped: " .. tostring(issue) .. ". Check inventory before re-arming.") end
+                end
+            end
+            task.wait(enabled and 0.1 or 1)
+        end
+    end
+end)()
 ui.log = settingsTab:Paragraph({ Title = "Recent activity", Desc = "Ready." })
 installAntiAFK()
 

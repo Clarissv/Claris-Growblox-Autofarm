@@ -1581,6 +1581,64 @@ test("Multiple drop requests start together and share one inventory reconciliati
     assert(f.inventory:count(954) == 12 and f.inventory:count(955) == 8 and f.app.pending == 0)
 end)
 
+local function batchPNBFixture(amount)
+    local f = pickupFixture()
+    f.app.config.options.pnbBatch = true
+    f.serverItems[954] = amount
+    f.app.config.points.blockBox.standX, f.boxes[12] = 10, {}
+    local hits, placements = {}, 0
+    f.app.runtime.handlers = {
+        canPlace = function() return true end,
+        setTile = function(_, x, y, id)
+            assert(f.avatar.x == 10.5 and f.avatar.y == 9)
+            placements = placements + 1
+            f.serverItems[954] = f.serverItems[954] - 1
+            f.world.fg[y][x] = id
+        end,
+        hit = function(x, y)
+            assert(f.avatar.x == 10.5 and f.avatar.y == 9)
+            assert(placements == amount, "Hit before the whole batch was placed")
+            local key = y * 100 + x
+            hits[key] = (hits[key] or 0) + 1
+            if hits[key] == 2 then
+                f.world.fg[y][x] = 0
+                f.addDrop(key, 955, 1, x+0.5, y+0.5)
+                f.addDrop(key+10000, 112, 1, x+0.5, y+0.5)
+            end
+        end,
+    }
+    f.hooks.takeControls()
+    return f
+end
+
+test("Batch PNB places ten blocks before hitting and collects the outer columns without walking", function()
+    local f = batchPNBFixture(10)
+    f.hooks.runPNB(1)
+    assert(f.app.stats.broken == 10 and f.inventory:count(955) == 10 and f.app.stats.gems == 10)
+    assert(#f.drops == 0 and #f.requests == 20 and f.app.pending == 0)
+    assert(f.avatar.x == 10.5 and f.avatar.y == 9)
+end)
+
+test("Batch PNB finishes a partial last batch without inventing blocks", function()
+    local f = batchPNBFixture(3)
+    f.hooks.runPNB(1)
+    assert(f.app.stats.broken == 3 and f.inventory:count(955) == 3 and #f.drops == 0)
+end)
+
+test("Unconfirmed batch placement never advances to hits", function()
+    local f = batchPNBFixture(10)
+    f.app.runtime.handlers.setTile = function(_, x, y, id) f.world.fg[y][x] = id end
+    f.app.runtime.handlers.hit = function() error("Must not hit unconfirmed placements") end
+    rejects(function() f.hooks.runPNB(1) end, "Server did not confirm every batch placement")
+    assert(f.app.stats.broken == 0 and f.serverItems[954] == 10)
+end)
+
+test("Batch pickup refusal stops without walking or beginning another placement batch", function()
+    local f = batchPNBFixture(10)
+    f.accept = function() return 0 end
+    rejects(function() f.hooks.runPNB(1) end, "server refused nearby drop pickups")
+    assert(f.avatar.x == 10.5 and f.avatar.y == 9 and #f.drops == 20)
+end)
 test("Single-block PNB claims returned blocks and other drops before placing again", function()
     local f = pickupFixture()
     f.serverItems[954] = 1
