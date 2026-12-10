@@ -760,7 +760,7 @@ end
 return Navigation
 
 end)()
-local VERSION = "0.1.49"
+local VERSION = "0.1.50"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -6359,7 +6359,7 @@ end)()
 App.store = (function()
     local api = {enabled=false, busy=false, bought=0, quantity=1, attempts=0, status="Off.", history={}}
     local file = ROOT .. "/store-history.json"
-    local loaded, nextAt, balanceAt, balance, sessionRuntime = false, 0, -math.huge, nil, nil
+    local loaded, nextAt, balanceAt, balance, sessionRuntime, sessionWorld = false, 0, -math.huge, nil, nil, nil
     local function persist()
         writeJSON(file, {version=1, userId=ACCOUNT_ID, history=api.history, lastError=api.lastError, pending=api.pending})
     end
@@ -6373,9 +6373,16 @@ App.store = (function()
         end
         loaded=true
     end
+    function api.refreshStatus()
+        if not api.onStatus then return true end
+        local ok,issue=pcall(api.onStatus,api.status)
+        api.uiError=not ok and tostring(issue) or nil
+        if not ok then api.lastUIError=api.uiError end
+        return ok
+    end
     local function display(text)
         api.status=text
-        if api.onStatus then pcall(api.onStatus, text) end
+        api.refreshStatus()
     end
     local function log(text, skipSave)
         local line=os.date("%Y-%m-%d %H:%M:%S") .. " | " .. text
@@ -6395,7 +6402,8 @@ App.store = (function()
         display(text)
     end
     local function connected(r)
-        return r and App.runtime==r and r.world and r.world.name and r.world.name~="" and not pickerOpen(r)
+        return App.alive and env.ClarisGrowbloxApp==App and player.UserId==ACCOUNT_ID
+            and r and App.runtime==r and r.world and r.world.name and r.world.name~="" and not pickerOpen(r)
     end
     local function price(offer)
         local ok, prices=pcall(function()
@@ -6422,7 +6430,8 @@ App.store = (function()
             "Free a backpack slot before arming Auto Buy.")
         api.offer, api.quantity, api.bought, api.attempts=offer,quantity,0,0
         api.enabled, App.autoBuyEnabled=true,true
-        sessionRuntime=App.runtime
+        api.calendars=ready.calendars
+        sessionRuntime,sessionWorld=App.runtime,App.runtime.world.name
         nextAt,balanceAt,balance=0,os.clock(),ready.gems
         log("Armed " .. offer.key .. "; target=" .. quantity .. "; prior error=" .. tostring(api.lastError))
         display("Armed. Readiness verified; gems and backpack space are ready.")
@@ -6442,16 +6451,23 @@ App.store = (function()
     local function step()
         if os.clock()<nextAt then return end
         local r=sessionRuntime
-        if not connected(r) then api.stop("Stopped: world connection changed. Re-arm after reconnecting.",true); return end
+        if not connected(r) or r.world.name~=sessionWorld then
+            api.stop("Stopped: world connection changed. Re-arm after reconnecting.",true); return
+        end
         if App.pending>0 then display("Waiting for current game request; Auto Buy remains armed."); return end
         local offer=api.offer
         local now=Workspace:GetServerTimeNow()
         local elapsed=(now+25200)%86400
         local stock=Workspace:GetAttribute("StockLeft_" .. offer.key)
         api.observedStock,api.serverTime=stock,now
-        -- During the first two minutes after server midnight, ask the server even if replication still says zero.
-        local resetWindow=offer.key=="growblox_calendar" and elapsed<120
-        local due=not offer.stock or stock==nil or type(stock)~="number" or stock>0 or resetWindow
+        -- During the first five minutes after server midnight, ask the server even if replication still says zero.
+        local resetWindow=offer.key=="growblox_calendar" and elapsed<300
+        local due
+        if offer.key=="growblox_calendar" then
+            due=(type(stock)=="number" and stock>0) or resetWindow
+        else
+            due=not offer.stock or stock==nil or type(stock)~="number" or stock>0
+        end
         if stock==-1 then
             display("Offer unavailable for the current season; still armed.")
             return
@@ -6462,6 +6478,7 @@ App.store = (function()
         if balance==nil or not due and not nearReset and os.clock()-balanceAt>=30
             or balance and balance<cost and os.clock()-balanceAt>=5 then
             local result=table.pack(pcall(bounded,r.world.call,App.config.options.actionTimeout,nil,"GetGems"))
+            if not App.alive or env.ClarisGrowbloxApp~=App or player.UserId~=ACCOUNT_ID then return end
             if not result[1] or type(result[2])~="number" then
                 nextAt=os.clock()+5
                 local issue="Gem check failed (no purchase sent): " .. tostring(result[1] and result[2] or result[2])
@@ -6471,23 +6488,76 @@ App.store = (function()
             balance,balanceAt=result[2],os.clock()
         end
         if not api.enabled or not App.alive then return end
-        if not connected(r) then error("World changed during gem check") end
+        if not connected(r) or r.world.name~=sessionWorld then error("World changed during gem check") end
         api.gems,api.price=balance,cost
         if balance<cost then
             display("Waiting for gems: " .. balance .. "/" .. cost .. "; still armed.")
             return
         end
         if not due then
-            display("Waiting for stock; next server reset in " .. math.ceil((86400-elapsed)/60) .. " minutes. Gems ready: " .. balance)
+            local message=type(stock)=="number" and "Waiting for stock; " or "Waiting for stock data; "
+            display(message .. "next server reset in " .. math.ceil((86400-elapsed)/60) .. " minutes. Gems ready: " .. balance)
             return
         end
         api.attempts=api.attempts+1
-        api.pending={key=offer.key, serverTime=now, beforeGems=balance, attempt=api.attempts}
+        api.pending={key=offer.key, serverTime=now, beforeGems=balance, beforeCalendars=api.calendars,
+            cost=cost, attempt=api.attempts}
         persist() -- A lost reply stays unconfirmed across re-arm/reload; never blindly retry it.
         log("BuyItem attempt=" .. api.attempts .. "; key=" .. offer.key .. "; stock=" .. tostring(stock)
             .. "; serverTime=" .. now .. "; gems=" .. balance .. "; resetWindow=" .. tostring(resetWindow),true)
         display("Buying " .. offer.key .. " (attempt " .. api.attempts .. ")...")
-        local accepted,result=bounded(r.world.call,App.config.options.actionTimeout,nil,"BuyItem",offer.key)
+        -- Net.call owns a 20-second reply timeout. Let that finish before deciding the outcome.
+        local nativeMs
+        local worldCall=r.world.call
+        local function measuredPurchase()
+            local started=os.clock()
+            local reply=table.pack(pcall(worldCall,"BuyItem",offer.key))
+            nativeMs=(os.clock()-started)*1000
+            if not reply[1] then error(reply[2],0) end
+            return table.unpack(reply,2,reply.n)
+        end
+        local observedAt=os.clock()
+        local callOK,accepted,result=pcall(bounded,measuredPurchase,math.max(25,App.config.options.actionTimeout),nil)
+        assert(connected(r) and r.world.name==sessionWorld,"Connection changed during purchase; inspect inventory before re-arming.")
+        api.lastTiming={key=offer.key,ms=nativeMs,observedMs=(os.clock()-observedAt)*1000,confirmed=false,
+            outcome=not callOK and "request error" or accepted==true and "accepted" or accepted==false and "refused" or "invalid reply"}
+        log("BuyItem reply timing; key=" .. offer.key .. "; nativeMs=" .. tostring(nativeMs)
+            .. "; observedMs=" .. api.lastTiming.observedMs .. "; outcome=" .. api.lastTiming.outcome,true)
+        local recoveredCalendars
+        if not callOK then
+            local callIssue=tostring(accepted)
+            log("Purchase reply error: " .. callIssue)
+            if offer.key=="growblox_calendar" and App.pending==0 and connected(r) then
+                display("Purchase reply missing; verifying Calendar delivery with the server...")
+                local verified,bag,gems,calendars=pcall(function()
+                    assert(connected(r) and r.world.name==sessionWorld,"World changed before delivery verification.")
+                    local snapshot=bounded(r.world.call,math.max(25,App.config.options.actionTimeout),nil,"GetInventory")
+                    assert(connected(r) and r.world.name==sessionWorld,"World changed during delivery verification.")
+                    local currentGems=bounded(r.world.call,math.max(25,App.config.options.actionTimeout),nil,"GetGems")
+                    assert(connected(r) and r.world.name==sessionWorld,"World changed during delivery verification.")
+                    assert(type(snapshot)=="table" and type(snapshot.slots)=="table" and type(currentGems)=="number",
+                        "Delivery verification response unavailable.")
+                    local count=0
+                    for _,slot in pairs(snapshot.slots) do
+                        assert(type(slot)=="table" and type(slot[1])=="number" and type(slot[2])=="number",
+                            "Invalid delivery verification inventory.")
+                        if slot[1]==15822 then count=count+slot[2] end
+                    end
+                    assert(count==api.pending.beforeCalendars+1 and currentGems==api.pending.beforeGems-api.pending.cost,
+                        "Calendar count and gems do not confirm delivery.")
+                    return snapshot,currentGems,count
+                end)
+                if verified then
+                    recoveredCalendars=calendars
+                    accepted,result=true,{items={{15822,1}},gems=gems,slots=bag.capacity}
+                    log("Calendar delivery verified from server inventory and gems; no second BuyItem sent.")
+                else
+                    error(callIssue .. " | Delivery check: " .. tostring(bag),0)
+                end
+            else
+                error(callIssue,0)
+            end
+        end
         if accepted==false then
             api.pending=nil
             local kind,message=rejected(result)
@@ -6511,31 +6581,49 @@ App.store = (function()
             end
         end
         validPairs(result.items);validPairs(result.remove or {})
+        local receivedCalendars=0
+        for _,item in pairs(result.items) do
+            if item[1]==15822 then receivedCalendars=receivedCalendars+item[2] end
+        end
+        if offer.key=="growblox_calendar" then
+            assert(receivedCalendars==1,"Unconfirmed purchase: expected Calendar missing from reply; inspect inventory before clearing the saved attempt.")
+        end
         assert(type(r.inventory.add)=="function" and type(r.inventory.remove)=="function",
             "Backpack update hooks unavailable after purchase; inspect inventory before clearing the saved attempt.")
         -- Match the native Store hook so purchased items are visible during an armed multi-buy session.
-        for _,item in pairs(result.remove or {}) do r.inventory:remove(item[1],item[2]) end
-        for _,item in pairs(result.items) do r.inventory:add(item[1],item[2]) end
+        if recoveredCalendars then
+            -- The native client may already have applied the delivery; synchronize the absolute server count.
+            local difference=recoveredCalendars-r.inventory:count(15822)
+            if difference>0 then r.inventory:add(15822,difference)
+            elseif difference<0 then r.inventory:remove(15822,-difference) end
+        else
+            for _,item in pairs(result.remove or {}) do r.inventory:remove(item[1],item[2]) end
+            for _,item in pairs(result.items) do r.inventory:add(item[1],item[2]) end
+        end
+        if offer.key=="growblox_calendar" then api.calendars=recoveredCalendars or api.calendars+receivedCalendars end
         if type(result.slots)=="number" and result.slots>0 and result.slots==math.floor(result.slots) then
             r.inventory.capacity=result.slots
         end
         api.pending=nil
         api.bought=api.bought+1
+        api.lastTiming.confirmed=true
         balance=type(result.gems)=="number" and result.gems or math.max(0,balance-cost)
         balanceAt=os.clock()
         log("Purchase confirmed; key=" .. offer.key .. "; count=" .. api.bought .. "/" .. api.quantity .. "; gems=" .. balance)
         -- Reconcile the local backpack from server state without delaying the next purchase.
         api.inventoryDirty=true
         if api.bought>=api.quantity then api.stop("Target reached: " .. api.bought .. "/" .. api.quantity)
-        else display("Purchase confirmed: " .. api.bought .. "/" .. api.quantity .. "; still armed.") end
-        nextAt=os.clock()+0.1
+        else display("Purchase confirmed: " .. api.bought .. "/" .. api.quantity .. (api.enabled and "; still armed." or "; Off.")) end
+        nextAt=os.clock()+0.05
     end
     function api.tick()
         if not App.alive or not api.enabled or api.busy then return end
         api.busy=true
         local ok,issue=pcall(step)
         api.busy=false
-        if not ok then api.stop("Stopped: " .. tostring(issue) .. (api.pending and " | Purchase outcome unknown; inspect inventory." or ""),true) end
+        if not ok and App.alive and env.ClarisGrowbloxApp==App and player.UserId==ACCOUNT_ID then
+            api.stop("Stopped: " .. tostring(issue) .. (api.pending and " | Purchase outcome unknown; inspect inventory." or ""),true)
+        end
     end
     local function check(offer)
         offer=offer or {key="growblox_calendar",price=85000}
@@ -6543,6 +6631,7 @@ App.store = (function()
         api.load()
         local r=App.runtime
         assert(connected(r),"Connect to a world first.")
+        local checkingWorld=r.world.name
         assert(type(r.inventory)=="table" and type(r.inventory.add)=="function" and type(r.inventory.remove)=="function",
             "Reconnect: backpack update hooks are unavailable.")
         persist() -- Verify the purchase journal can be written before declaring readiness.
@@ -6550,7 +6639,7 @@ App.store = (function()
         local gems=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetGems")
         assert(type(gems)=="number","GetGems did not return a numeric balance.")
         local bag=bounded(r.world.call,App.config.options.actionTimeout,nil,"GetInventory")
-        assert(connected(r),"World changed during the Store check.")
+        assert(connected(r) and r.world.name==checkingWorld,"World changed during the Store check.")
         assert(type(bag)=="table" and type(bag.slots)=="table","GetInventory did not return a backpack.")
         local used,calendars=0,0
         for _,slot in pairs(bag.slots) do
@@ -6580,11 +6669,60 @@ App.store = (function()
         if not ok then error(result,0) end
         return result,info
     end
+    -- Read-only round trips use the generic GetGems path, not BuyItem acceptance.
+    function api.measureLatency(count,onSample,cancelled)
+        idle()
+        assert(not api.enabled and not api.busy,"Turn Auto Buy off before measuring Store response time.")
+        count=count or 10
+        assert(type(count)=="number" and count==math.floor(count) and count>=1 and count<=20,"Use 1 to 20 samples.")
+        local r=App.runtime
+        assert(connected(r),"Connect to a world first.")
+        local measuredWorld,worldCall=r.world.name,r.world.call
+        local samples={}
+        api.latencySamples=samples
+        App.configuring=true
+        local ok,issue=pcall(function()
+            for index=1,count do
+                if cancelled and cancelled() then break end
+                assert(connected(r) and r.world.name==measuredWorld,"World changed during latency check.")
+                local nativeMs
+                local value=bounded(function()
+                    local started=os.clock()
+                    local gems=worldCall("GetGems")
+                    nativeMs=(os.clock()-started)*1000
+                    return gems
+                end,math.max(25,App.config.options.actionTimeout),nil)
+                assert(connected(r) and r.world.name==measuredWorld,"World changed during latency check.")
+                assert(type(value)=="number","GetGems did not return a numeric balance.")
+                samples[#samples+1]=nativeMs
+                if onSample then pcall(onSample,nativeMs,index) end
+                if index<count and not (cancelled and cancelled()) then task.wait(0.25) end
+            end
+        end)
+        App.configuring=false
+        if not ok then error(issue,0) end
+        local sorted,total={},0
+        for index,ms in ipairs(samples) do sorted[index]=ms;total=total+ms end
+        table.sort(sorted)
+        local n=#sorted
+        local report={samples=samples,count=n,cancelled=n<count}
+        if n>0 then
+            report.min,report.max,report.mean=sorted[1],sorted[n],total/n
+            report.median=n%2==1 and sorted[(n+1)/2] or (sorted[n/2]+sorted[n/2+1])/2
+            report.p95=sorted[math.ceil(n*0.95)]
+        end
+        api.lastLatency=report
+        return report
+    end
     function api.diagnostics()
         api.load()
         return "Claris v" .. VERSION .. " Store history\nEnabled=" .. tostring(api.enabled)
             .. "; confirmed=" .. api.bought .. "/" .. api.quantity .. "; attempts=" .. api.attempts
             .. "\nLast error: " .. tostring(api.lastError) .. "\nUnconfirmed purchase: " .. tostring(api.pending and api.pending.key)
+            .. "\nUI update error: " .. tostring(api.uiError) .. "; last: " .. tostring(api.lastUIError)
+            .. "\nStatus: " .. api.status
+            .. "\nLast BuyItem reply ms: " .. tostring(api.lastTiming and api.lastTiming.ms)
+            .. "; outcome: " .. tostring(api.lastTiming and api.lastTiming.outcome)
             .. "\nHistory save error: " .. tostring(api.historyError) .. "\n" .. table.concat(api.history,"\n")
     end
     function api.clearPending()
@@ -7507,11 +7645,15 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
     local history=tab:Paragraph({Title="Last Store error",Desc="No saved error loaded."})
     local toggle,dropdown,workerStarted,updating
     api.onStatus=function(text)
-        paragraphSet(status,"Store status",text .. "\nConfirmed purchases: " .. api.bought .. "/" .. api.quantity)
-        paragraphSet(history,"Last Store error",api.lastError or "No errors recorded.")
         if toggle and toggle.Value~=api.enabled then
-            updating=true;pcall(function()toggle:Set(api.enabled, false, false)end);updating=false
+            updating=true
+            local ok,issue=pcall(function()toggle:Set(api.enabled, false, false)end)
+            updating=false
+            if not ok then error(issue,0) end
         end
+        local timing=api.lastTiming and api.lastTiming.ms and string.format("\nLast BuyItem reply: %.1f ms (%s)",api.lastTiming.ms,api.lastTiming.outcome) or ""
+        paragraphSet(status,"Store status",text .. "\nConfirmed purchases: " .. api.bought .. "/" .. api.quantity .. timing)
+        paragraphSet(history,"Last Store error",api.lastError or "No errors recorded.")
     end
     local function showHistory()
         local ok,text=pcall(api.diagnostics)
@@ -7573,7 +7715,7 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
                         local synced,issue=pcall(refreshInventory)
                         if not synced then paragraphSet(history,"Store inventory sync",tostring(issue)) end
                     end
-                    task.wait(api.enabled and 0.1 or 1)
+                    task.wait(api.enabled and 0.05 or 1)
                 end
             end)
         end
@@ -7689,6 +7831,8 @@ task.spawn(function()
 end)
 task.spawn(function()
     while App.alive do
+        -- Refresh from the UI scheduler even if a game reply resumed the purchase worker in another context.
+        App.store.refreshStatus()
         syncRunToggles()
         refreshPNBCheckpoint()
         if App.job == "rotation" and App.jobToken == App.token and App.rotationState and App.pending == 0

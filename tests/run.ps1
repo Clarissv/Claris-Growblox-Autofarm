@@ -52,6 +52,7 @@ try {
     Invoke-Lua $coreSource 'src/core.lua' $false
     Invoke-Lua ([IO.File]::ReadAllText((Join-Path $projectPath 'src\navigation.lua'))) 'src/navigation.lua' $false
     Invoke-Lua ([IO.File]::ReadAllText((Join-Path $projectPath 'src\main.lua'))) 'src/main.lua' $false
+    Invoke-Lua ([IO.File]::ReadAllText((Join-Path $projectPath 'store-latency-check.lua'))) 'store-latency-check.lua' $false
     if (-not $SkipArtifacts) {
         foreach ($artifact in @('main.lua', 'loader.lua')) {
             Invoke-Lua ([IO.File]::ReadAllText((Join-Path $projectPath $artifact))) $artifact $false

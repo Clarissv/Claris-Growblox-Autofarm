@@ -8106,13 +8106,14 @@ do
         f.store=f.app.store
         f.offer={key="growblox_calendar",price=85000,stock=100}
         f.app.runtime.items[15822]={name="Growblox Calendar"}
-        f.calendarCount,f.bagCapacity=0,54
+        f.calendarCount,f.bagCapacity,f.inventoryChecks=0,54,0
         f.stock,f.serverTime,f.gems,f.gemChecks,f.buys=0,86400*21000-25200+500,300000,0,0
         f.services.Workspace.GetAttribute=function(_,key) assert(key=="StockLeft_growblox_calendar");return f.stock end
         f.services.Workspace.GetServerTimeNow=function()return f.serverTime+os.clock()end
         f.server=function(method,key)
             if method=="GetGems" then f.gemChecks=f.gemChecks+1; if f.gemFault then error("gem service unavailable") end;return f.gems end
             if method=="GetInventory" then
+                f.inventoryChecks=f.inventoryChecks+1
                 local slots={{18,1}}
                 if f.calendarCount>0 then slots[#slots+1]={15822,f.calendarCount} end
                 return {slots=slots,capacity=f.bagCapacity}
@@ -8134,6 +8135,16 @@ do
         assert(f.store.status:find("Waiting for stock",1,true))
     end)
 
+    test("Missing calendar stock waits outside midnight grace and attempts at reset",function()
+        local f=storeFixture()
+        f.stock=nil
+        f.serverTime=86400*21000-25200+1000
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==0 and f.store.enabled and f.store.status:find("Waiting for stock data",1,true))
+        f.serverTime=86400*21001-25200
+        f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and not f.store.enabled)
+    end)
     test("Server midnight triggers a calendar attempt despite a stale zero stock attribute",function()
         local f=storeFixture()
         f.store.arm(f.offer,1);f.store.tick()
@@ -8302,9 +8313,9 @@ do
         task.wait=function(seconds)nativeWait(seconds);coroutine.yield()end
         assert(coroutine.resume(co))
         assert(buys==1 and toggle.Value and app.store.enabled)
-        for i=1,8 do
+        local deadline=os.clock()+1
+        while app.store.bought<1 and os.clock()<deadline do
             assert(coroutine.resume(co))
-            if app.store.bought==1 then break end
         end
         task.wait=nativeWait
         assert(buys==2 and app.store.bought==1 and not toggle.Value)
@@ -8422,6 +8433,315 @@ do
         f.stock=100;f.buy=function()return true,{gems=215000}end
         f.store.arm(f.offer,1);f.store.tick()
         assert(not f.store.enabled and f.store.pending and f.store.bought==0 and f.buys==1)
+    end)
+
+    test("Calendar retries cross the old two-minute cutoff while stock replication is stale",function()
+        local f=storeFixture()
+        f.serverTime=86400*21001-25200+119
+        f.buy=function()
+            if f.buys==1 then return false,"Sold out" end
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        task.wait(2.1);f.store.tick()
+        assert(f.buys==2 and f.store.bought==1 and not f.store.enabled,
+            "buys="..f.buys.." bought="..f.store.bought.." enabled="..tostring(f.store.enabled).." status="..f.store.status)
+    end)
+
+    test("Calendar stale-stock grace expires after five minutes without endless requests",function()
+        local f=storeFixture()
+        f.serverTime=86400*21001-25200+301
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==0 and f.store.enabled)
+    end)
+
+    test("A Calendar success without its expected item remains unconfirmed",function()
+        for _,items in ipairs({{},{{228,5}},{{15822,2}}}) do
+            local f=storeFixture()
+            f.stock=100;f.buy=function()return true,{gems=215000,items=items}end
+            f.store.arm(f.offer,1);f.store.tick()
+            assert(not f.store.enabled and f.store.pending and f.store.bought==0)
+            task.wait(1);f.store.tick();assert(f.buys==1)
+        end
+    end)
+
+    test("A twelve-second Calendar reply completes within the native request timeout",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1)
+        local waiting
+        f.spawn=function(fn)waiting=fn end
+        local started=os.clock()
+        f.onWait=function()
+            if os.clock()-started>=12 and waiting then
+                local ready=waiting;waiting=nil;ready()
+            end
+        end
+        f.store.tick()
+        assert(os.clock()-started>=12 and f.store.bought==1 and f.buys==1 and not f.store.pending)
+    end)
+
+    test("An in-flight Calendar timeout sends neither verification requests nor another purchase",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1)
+        local checks,requests,waiting=f.inventoryChecks,0,nil
+        f.spawn=function(fn)requests=requests+1;waiting=fn end
+        f.store.tick()
+        assert(os.clock()>=25 and f.app.pending==1 and f.store.pending and not f.store.enabled)
+        assert(requests==1 and f.inventoryChecks==checks)
+        -- The original request can complete late; the paused buyer must never resend it.
+        waiting()
+        task.wait(1);f.store.tick()
+        assert(f.buys==1 and requests==1 and f.store.pending and not f.store.enabled and f.app.pending==0)
+    end)
+
+    test("Ten and twenty delayed Calendar purchases stay sequential without extra readiness reads",function()
+        for _,target in ipairs({10,20}) do
+            local f=storeFixture()
+            f.stock,f.gems=100,85000*target
+            f.store.arm(f.offer,target)
+            local checks,gems=f.inventoryChecks,f.gemChecks
+            local waiting,readyAt,active,peak=nil,nil,0,0
+            f.spawn=function(fn)
+                assert(not waiting,"Overlapping purchase requests")
+                waiting,readyAt=fn,os.clock()+0.03
+                active=active+1;peak=math.max(peak,active)
+            end
+            f.onWait=function()
+                if waiting and os.clock()>=readyAt then
+                    local ready=waiting;waiting=nil;active=active-1;ready()
+                end
+            end
+            local started=os.clock()
+            while f.store.enabled and os.clock()-started<3 do
+                f.store.tick()
+                if f.store.enabled then task.wait(0.05) end
+            end
+            assert(f.store.bought==target and f.buys==target and not f.store.pending and not f.store.enabled)
+            assert(f.calendarCount==target and f.inventory:count(15822)==target and f.gems==0)
+            assert(peak==1 and f.inventoryChecks==checks and f.gemChecks==gems)
+            assert(os.clock()-started<3,"Unexpected delay in the sequential buyer")
+            print("Simulated 30ms Calendar replies: " .. target .. " purchases in " .. string.format("%.2f",os.clock()-started) .. " seconds")
+        end
+    end)
+
+    test("A lost Calendar reply recovers from exact server inventory and gem deltas",function()
+        local f=storeFixture()
+        f.stock=100;f.calendarCount=3;f.inventory:add(15822,3)
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            error("no answer from the server: BuyItem")
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and not f.store.pending and not f.store.enabled)
+        assert(f.inventory:count(15822)==4 and f.store.calendars==4)
+        assert(f.store.diagnostics():find("delivery verified",1,true))
+    end)
+
+    test("Recovery does not add a Calendar twice when native inventory already updated",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1;f.inventory:add(15822,1)
+            error("reply lost")
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and f.inventory:count(15822)==1)
+    end)
+
+    test("Unchanged gems or an unrelated inventory increase cannot confirm recovery",function()
+        for _,change in ipairs({"gemsOnly","calendarOnly","twoCalendars"}) do
+            local f=storeFixture()
+            f.stock=100
+            f.buy=function()
+                if change~="calendarOnly" then f.gems=f.gems-85000 end
+                if change~="gemsOnly" then f.calendarCount=change=="twoCalendars" and 2 or 1 end
+                error("reply lost")
+            end
+            f.store.arm(f.offer,1);f.store.tick()
+            assert(not f.store.enabled and f.store.pending and f.store.bought==0 and f.buys==1,change)
+        end
+    end)
+
+    test("Delivery verification preserves manual Off during a nonfinal purchase",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()
+            f.store.stop("Off.")
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            error("reply lost")
+        end
+        f.store.arm(f.offer,2);f.store.tick()
+        assert(f.store.bought==1 and not f.store.enabled and not f.app.autoBuyEnabled and not f.store.pending)
+        assert(f.store.status:find("Off",1,true))
+    end)
+
+    test("World changes during a purchase cannot verify a delivery in another world",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()f.world.name="OTHER";error("world moved")end
+        f.store.arm(f.offer,1)
+        local checks=f.inventoryChecks
+        f.store.tick()
+        assert(f.store.pending and not f.store.enabled and f.store.bought==0 and f.inventoryChecks==checks)
+    end)
+
+    test("World changes between verification reads keep the attempt unconfirmed",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=1
+            error("reply lost")
+        end
+        f.store.arm(f.offer,1)
+        local native=f.server
+        f.server=function(method,...)
+            local result=native(method,...)
+            if method=="GetInventory" then f.world.name="OTHER" end
+            return result
+        end
+        f.store.tick()
+        assert(f.store.pending and not f.store.enabled and f.store.bought==0)
+    end)
+
+    test("An old controller cannot overwrite history after a reload replaces it",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()
+            f.env.ClarisGrowbloxApp={alive=true}
+            f.savedAtReply=f.files["ClarisGrowblox/accounts/1234/store-history.json"]
+            error("old controller reply")
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.pending and f.store.bought==0 and f.buys==1)
+        assert(f.files["ClarisGrowblox/accounts/1234/store-history.json"]==f.savedAtReply)
+    end)
+
+    test("A replaced controller cannot save a late waiting-balance failure",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        local native=f.server
+        f.server=function(method,...)
+            if method=="GetGems" then
+                f.env.ClarisGrowbloxApp={alive=true}
+                f.savedAtReply=f.files["ClarisGrowblox/accounts/1234/store-history.json"]
+                error("old balance reply")
+            end
+            return native(method,...)
+        end
+        task.wait(31);f.store.tick()
+        assert(f.buys==0 and f.store.lastError==nil)
+        assert(f.files["ClarisGrowblox/accounts/1234/store-history.json"]==f.savedAtReply)
+    end)
+
+    test("The separate UI loop recovers a failed final Store paragraph update",function()
+        local f,app,controls,workers=actualUIFixture()
+        local paragraph=controls["Store status"].ParagraphFrame
+        local setDesc=paragraph.SetDesc
+        paragraph.SetDesc=function()error("temporary UI context error")end
+        app.store.quantity,app.store.bought=1,1
+        controls["Auto buy"].Value=true
+        app.store.stop("Target reached: 1/1")
+        assert(not controls["Auto buy"].Value and app.store.uiError)
+        paragraph.SetDesc=setDesc
+        local co=coroutine.create(workers[2])
+        local nativeWait=task.wait
+        task.wait=function(seconds)nativeWait(seconds);coroutine.yield()end
+        local ok,issue=coroutine.resume(co)
+        task.wait=nativeWait
+        assert(ok,tostring(issue))
+        assert(controls["Store status"].Desc:find("Target reached: 1/1",1,true))
+        assert(not app.store.uiError and app.store.lastUIError:find("temporary UI",1,true))
+        app.alive=false
+    end)
+
+    test("BuyItem reply timing excludes request scheduling and polling delay",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1)
+        f.spawn=function(fn)task.defer(fn)end
+        f.buy=function()
+            task.wait(0.03)
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.tick()
+        local timing=f.store.lastTiming
+        assert(f.store.bought==1 and timing.confirmed and timing.outcome=="accepted")
+        assert(math.abs(timing.ms-30)<0.001 and timing.observedMs>timing.ms+40)
+        assert(f.store.diagnostics():find("BuyItem reply timing",1,true))
+    end)
+
+    test("Refused and failed BuyItem replies have timing without counting acceptance",function()
+        for _,mode in ipairs({"refused","error"}) do
+            local f=storeFixture()
+            f.stock=100;f.store.arm(f.offer,1)
+            f.buy=function()
+                task.wait(0.04)
+                if mode=="error" then error("missing reply") end
+                return false,"Sold out"
+            end
+            f.store.tick()
+            assert(f.store.bought==0 and not f.store.lastTiming.confirmed)
+            assert(math.abs(f.store.lastTiming.ms-40)<0.001)
+            assert(f.store.lastTiming.outcome==(mode=="refused" and "refused" or "request error"))
+        end
+    end)
+
+    test("Read-only latency samples measure native calls and report correct statistics",function()
+        local f=storeFixture()
+        local native=f.server
+        f.spawn=function(fn)task.defer(fn)end
+        f.server=function(method,...)
+            assert(f.app.configuring and f.app.pending==1)
+            if method=="GetGems" then task.wait(0.02+(f.gemChecks+1)*0.001) end
+            return native(method,...)
+        end
+        local progress=0
+        local report=f.store.measureLatency(10,function(ms,index)
+            assert(index==progress+1 and math.abs(ms-(20+index))<0.001)
+            progress=index
+        end)
+        assert(progress==10 and report.count==10 and not report.cancelled)
+        assert(math.abs(report.min-21)<0.001 and math.abs(report.max-30)<0.001)
+        assert(math.abs(report.mean-25.5)<0.001 and math.abs(report.median-25.5)<0.001 and math.abs(report.p95-30)<0.001)
+        assert(f.buys==0 and f.gemChecks==10 and not f.app.configuring and f.app.pending==0)
+    end)
+
+    test("Canceling the latency probe stops remaining samples without purchases",function()
+        local f=storeFixture()
+        local stop=false
+        local report=f.store.measureLatency(10,function(_,index)stop=index>=2 end,function()return stop end)
+        assert(report.count==2 and report.cancelled and f.gemChecks==2 and f.buys==0)
+        assert(not f.app.configuring and f.app.pending==0)
+    end)
+
+    test("Latency sampling cannot run while Auto Buy is armed",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        rejects(function()f.store.measureLatency(10)end,"Turn Auto Buy off")
+        assert(f.gemChecks==1 and f.buys==0 and f.store.enabled and not f.app.configuring)
+    end)
+
+    test("Latency timeout keeps its original request pending and releases configuration",function()
+        local f=storeFixture()
+        local waiting
+        f.spawn=function(fn)waiting=fn end
+        rejects(function()f.store.measureLatency(10)end,"Request timed out")
+        assert(f.app.pending==1 and not f.app.configuring and #f.store.latencySamples==0 and f.buys==0)
+        waiting()
+        assert(f.app.pending==0 and f.gemChecks==1 and f.buys==0)
+    end)
+
+    test("Latency world changes fail with no purchase and release configuration",function()
+        local f=storeFixture()
+        local native=f.server
+        f.server=function(method,...)
+            local result=native(method,...)
+            f.world.name="OTHER"
+            return result
+        end
+        rejects(function()f.store.measureLatency(10)end,"World changed")
+        assert(f.gemChecks==1 and f.buys==0 and not f.app.configuring and f.app.pending==0)
     end)
 
     test("Store diagnostics UI shows and copies the saved error after re-arming",function()
