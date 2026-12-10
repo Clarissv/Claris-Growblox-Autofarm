@@ -8380,6 +8380,53 @@ do
         assert(text:find("no purchase sent",1,true))
     end)
 
+    test("One-shot Calendar probe sends exactly once at zero stock and never retries a sold-out refusal",function()
+        local f=storeFixture()
+        f.buy=function()return false,"Sold out"end
+        local sent=f.store.probeCalendar()
+        assert(sent==true and f.buys==1 and f.store.attempts==1)
+        assert(not f.store.enabled and not f.store.probeOnly and not f.app.autoBuyEnabled and not f.store.pending)
+        assert(f.store.status:find("no retry",1,true))
+        task.wait(10);f.store.tick()
+        assert(f.buys==1 and f.store.attempts==1)
+    end)
+
+    test("One-shot Calendar probe confirms an unexpected acceptance at zero stock once",function()
+        local f=storeFixture()
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.probeCalendar()
+        assert(f.buys==1 and f.store.bought==1 and f.store.attempts==1)
+        assert(f.store.calendars==1 and f.inventory:count(15822)==1 and f.gems==215000)
+        assert(not f.store.enabled and not f.store.probeOnly and not f.app.autoBuyEnabled and not f.store.pending)
+        task.wait(10);f.store.tick()
+        assert(f.buys==1)
+    end)
+
+    test("One-shot Calendar probe retains an ambiguous attempt without retrying",function()
+        local f=storeFixture()
+        f.buy=function()error("reply lost")end
+        f.store.probeCalendar()
+        assert(f.buys==1 and not f.store.enabled and not f.store.probeOnly)
+        assert(f.store.pending and f.store.bought==0 and f.store.attempts==1)
+        task.wait(10);f.store.tick()
+        assert(f.buys==1 and f.store.pending)
+    end)
+
+    test("One-shot Calendar probe preflight refuses insufficient gems and full backpack without buying",function()
+        local f=storeFixture()
+        f.gems=84000
+        local sent,text=f.store.probeCalendar()
+        assert(sent==false and f.buys==0 and not f.store.probeOnly and not f.app.autoBuyEnabled)
+        assert(text:find("not enough gems",1,true))
+        local g=storeFixture();g.bagCapacity=1
+        sent,text=g.store.probeCalendar()
+        assert(sent==false and g.buys==0 and not g.store.probeOnly and not g.app.autoBuyEnabled)
+        assert(text:find("free a backpack slot",1,true))
+    end)
+
     test("Actual Auto Buy UI worker stays armed after sold out, then confirms a purchase with Store closed",function()
         local f,app,controls,workers=actualUIFixture()
         local stock,buys,gems=100,0,300000
@@ -8419,6 +8466,35 @@ do
         assert(buys==2 and app.store.bought==1 and not toggle.Value)
         assert(app.store.lastError:find("Sold out",1,true))
         assert(controls["Store status"].Desc:find("1/1",1,true))
+        app.alive=false
+    end)
+
+    test("Actual Auto Buy UI exposes the warned one-shot Calendar test and sends one request",function()
+        local f,app,controls,workers=actualUIFixture()
+        local buys=0
+        f.services.Workspace.GetAttribute=function()return 0 end
+        f.services.Workspace.GetServerTimeNow=function()return 86400*21001-25200+500+os.clock()end
+        app.runtime.world.call=function(method)
+            if method=="GetGems" then return 300000 end
+            if method=="GetInventory" then return {slots={},capacity=54} end
+            assert(method=="BuyItem")
+            buys=buys+1
+            return false,"Sold out"
+        end
+        local button=controls["One-shot Calendar test (may spend 85,000 gems)"]
+        assert(button,"missing test button")
+        assert(button.Props.Desc:find("never retries",1,true) and button.Props.Desc:find("85,000 gems",1,true),"missing risk warning")
+        f.spawn=function(fn,...)
+            if app.configuring then return fn(...) end
+            workers[#workers+1]=fn
+        end
+        button.Props.Callback()
+        local runProbe=workers[#workers]
+        f.spawn=function(fn,...)return fn(...)end
+        runProbe()
+        assert(buys==1 and app.store.attempts==1 and not app.store.probeOnly and not app.store.pending,
+            "UI request was not one-shot: buys="..buys.." attempts="..app.store.attempts.." status="..app.store.status)
+        assert(controls["Store status"].Desc:find("no retry",1,true),"UI did not show refusal status")
         app.alive=false
     end)
 

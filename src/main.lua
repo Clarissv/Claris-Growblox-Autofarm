@@ -1,7 +1,7 @@
 -- Built by build.mjs. Use the generated loader.lua in Delta.
 local Core = __CLARIS_CORE__
 local Navigation = __CLARIS_NAV__
-local VERSION = "0.1.52"
+local VERSION = "0.1.53"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -5009,6 +5009,7 @@ App.store = (function()
     function api.stop(text, failure)
         armGeneration=armGeneration+1
         api.enabled, App.autoBuyEnabled=false,false
+        api.probeOnly=false
         if failure then api.lastError=text end
         log(text)
         display(text)
@@ -5056,6 +5057,7 @@ App.store = (function()
     function api.arm(offer, quantity)
         api.load()
         assert(App.alive and not App.configuring and not api.busy and App.pending==0, "Wait for the current game request to settle.")
+        assert(not api.probeStarting and not api.probeOnly, "A one-shot Calendar test is active.")
         assert(not App.job, "Stop farming and lock recycling before enabling Auto Buy.")
         assert(not api.pending, "A previous purchase is unconfirmed. Inspect inventory and Store history before clearing it.")
         assert(type(offer)=="table" and type(offer.key)=="string" and type(offer.price)=="number", "Invalid Store offer.")
@@ -5115,7 +5117,14 @@ App.store = (function()
         if not connected(r) or r.world.name~=sessionWorld then
             api.stop("Stopped: world connection changed. Re-arm after reconnecting.",true); return
         end
-        if App.pending>0 then display("Waiting for current game request; Auto Buy remains armed."); return end
+        if App.pending>0 then
+            if api.probeOnly then
+                api.stop("Calendar probe canceled before sending: another game request is pending; no request sent.",true)
+            else
+                display("Waiting for current game request; Auto Buy remains armed.")
+            end
+            return
+        end
         local offer=api.offer
         local now=Workspace:GetServerTimeNow()
         local elapsed=(now+25200)%86400
@@ -5129,7 +5138,8 @@ App.store = (function()
         else
             due=not offer.stock or stock==nil or type(stock)~="number" or stock>0
         end
-        if stock==-1 then
+        if api.probeOnly then due=true end
+        if stock==-1 and not api.probeOnly then
             display("Offer unavailable for the current season; still armed.")
             return
         end
@@ -5149,10 +5159,14 @@ App.store = (function()
             end
             balance,balanceAt=result[2],os.clock()
         end
-        if not api.enabled or not App.alive then return end
+        if (not api.enabled and not api.probeOnly) or not App.alive then return end
         if not connected(r) or r.world.name~=sessionWorld then error("World changed during gem check") end
         api.gems,api.price=balance,cost
         if balance<cost then
+            if api.probeOnly then
+                api.stop("Calendar probe canceled before sending: not enough gems for the current price; no request sent.",true)
+                return
+            end
             display("Waiting for gems: " .. balance .. "/" .. cost .. "; still armed.")
             return
         end
@@ -5235,6 +5249,10 @@ App.store = (function()
             local kind,message=rejected(result)
             api.lastError="Server refused: " .. message
             log(api.lastError)
+            if api.probeOnly then
+                api.stop("One-shot Calendar probe refused: " .. message .. "; no retry.",true)
+                return
+            end
             if kind=="stop" then api.stop(api.lastError,true); return end
             if kind=="gems" then balance,balanceAt=nil,-math.huge end
             local delay=2
@@ -5301,7 +5319,7 @@ App.store = (function()
         nextAt=os.clock()+0.05
     end
     function api.tick()
-        if not App.alive or not api.enabled or api.busy then return end
+        if not App.alive or (not api.enabled and not api.probeOnly) or api.busy then return end
         api.busy=true
         local ok,issue=pcall(step)
         api.busy=false
@@ -5353,6 +5371,50 @@ App.store = (function()
         App.configuring=false
         if not ok then error(result,0) end
         return result,info
+    end
+    function api.probeCalendar()
+        api.load()
+        assert(App.alive and not App.configuring and not api.busy and App.pending==0,
+            "Wait for the current game request to settle before the Calendar test.")
+        assert(not App.job,"Stop farming and lock recycling before the Calendar test.")
+        assert(not api.enabled and not api.probeOnly and not api.probeStarting,
+            "Auto Buy or a Calendar test is already active.")
+        assert(not api.pending,"A previous purchase is unconfirmed. Inspect inventory and Store history before testing.")
+        assert(connected(App.runtime),"Connect to a world first.")
+        local generation=armGeneration
+        api.probeStarting=true
+        local offer={key="growblox_calendar",price=85000,stock=100}
+        App.configuring=true
+        local ok,result,ready=pcall(check,offer)
+        App.configuring=false
+        api.probeStarting=false
+        local function cancel(message)
+            local text="Calendar probe not sent: " .. tostring(message)
+            api.lastError=text
+            log(text)
+            display(text)
+            return false,text
+        end
+        if not ok then return cancel(result) end
+        if generation~=armGeneration then return cancel("test was canceled during readiness; no request sent.") end
+        if ready.gems<ready.price then
+            return cancel("not enough gems (" .. ready.gems .. "/" .. ready.price .. " current price).")
+        end
+        if type(ready.capacity)~="number" or not (ready.used<ready.capacity
+            or ready.calendars>0 and ready.calendars<200) then
+            return cancel("free a backpack slot before testing.")
+        end
+        api.offer,api.quantity,api.bought,api.attempts=offer,1,0,0
+        api.calendars=ready.calendars
+        api.probeOnly=true
+        App.autoBuyEnabled=true
+        sessionRuntime,sessionWorld=App.runtime,App.runtime.world.name
+        nextAt,balanceAt,balance=0,os.clock(),ready.gems
+        log("Started one-shot Calendar probe; stock=" .. tostring(Workspace:GetAttribute("StockLeft_growblox_calendar"))
+            .. "; one request only; no retries.")
+        display("Sending one Calendar request now, bypassing the stock wait. If accepted, the server may charge the current price (normally 85,000 gems).")
+        api.tick()
+        return true
     end
     function api.syncInventory()
         idle()
@@ -6397,6 +6459,15 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
     end)})
     toggle=tab:Toggle({Title="Auto buy",Value=false,Callback=function(value)
         if updating then return end
+        if api.probeStarting or api.probeOnly then
+            if value then
+                updating=true
+                pcall(function()toggle:Set(false,false)end)
+                updating=false
+            end
+            notify("Wait for the one-shot Calendar test to finish before changing Auto Buy.")
+            return
+        end
         if not value then api.stop(api.busy and "Off; pending request is still settling." or "Off.");return end
         local ok,issue=pcall(api.arm,offers[selected],quantity)
         if not App.alive or env.ClarisGrowbloxApp~=App or player.UserId~=ACCOUNT_ID then return end
@@ -6430,6 +6501,20 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
             if not ok then paragraphSet(status,"Store status",tostring(issue));notify(tostring(issue)) end
         end)
     end})
+    tab:Button({Title="One-shot Calendar test (may spend 85,000 gems)",
+        Desc="Sends one Calendar purchase request immediately, even if stock reads 0. If accepted, it charges the current price (normally 85,000 gems). A refusal stops; never retries. Sold-out only tests the refusal path.",
+        Callback=function()
+            task.spawn(function()
+                local ok,result,issue=pcall(api.probeCalendar)
+                if not ok then
+                    paragraphSet(status,"Store status","Calendar test stopped: " .. tostring(result) .. ". Check Store history and inventory before trying again.")
+                    notify(tostring(result))
+                elseif result==false then
+                    paragraphSet(status,"Store status",tostring(issue))
+                    notify(tostring(issue))
+                end
+            end)
+        end})
     tab:Button({Title="Show Store attempt history",Callback=showHistory})
     tab:Button({Title="Copy Store attempt history",Callback=function()
         local ok,text=showHistory()
