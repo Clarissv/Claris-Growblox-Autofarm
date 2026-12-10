@@ -1,7 +1,7 @@
 -- Built by build.mjs. Use the generated loader.lua in Delta.
 local Core = __CLARIS_CORE__
 local Navigation = __CLARIS_NAV__
-local VERSION = "0.1.50"
+local VERSION = "0.1.51"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -4988,6 +4988,7 @@ App.store = (function()
         return ok
     end
     local function display(text)
+        if api.status==text then return end
         api.status=text
         api.refreshStatus()
     end
@@ -5055,6 +5056,17 @@ App.store = (function()
             or lower:find("insufficient gem",1,true) or lower:find("afford",1,true) then return "gems",text end
         return "stop",text
     end
+    function api.pollDelay()
+        if not api.enabled then return 1 end
+        if api.offer and api.offer.key=="growblox_calendar" then
+            local ok,now=pcall(Workspace.GetServerTimeNow,Workspace)
+            if ok and type(now)=="number" then
+                local elapsed=(now+25200)%86400
+                if elapsed>=86398 then return 0 end -- One scheduler frame during the final two seconds.
+            end
+        end
+        return 0.05
+    end
     local function step()
         if os.clock()<nextAt then return end
         local r=sessionRuntime
@@ -5112,11 +5124,12 @@ App.store = (function()
         persist() -- A lost reply stays unconfirmed across re-arm/reload; never blindly retry it.
         log("BuyItem attempt=" .. api.attempts .. "; key=" .. offer.key .. "; stock=" .. tostring(stock)
             .. "; serverTime=" .. now .. "; gems=" .. balance .. "; resetWindow=" .. tostring(resetWindow),true)
-        display("Buying " .. offer.key .. " (attempt " .. api.attempts .. ")...")
+        api.status="Buying " .. offer.key .. " (attempt " .. api.attempts .. ")..." -- The UI loop paints after dispatch.
         -- Net.call owns a 20-second reply timeout. Let that finish before deciding the outcome.
-        local nativeMs
+        local nativeMs,sentServerTime
         local worldCall=r.world.call
         local function measuredPurchase()
+            sentServerTime=Workspace:GetServerTimeNow()
             local started=os.clock()
             local reply=table.pack(pcall(worldCall,"BuyItem",offer.key))
             nativeMs=(os.clock()-started)*1000
@@ -5126,10 +5139,17 @@ App.store = (function()
         local observedAt=os.clock()
         local callOK,accepted,result=pcall(bounded,measuredPurchase,math.max(25,App.config.options.actionTimeout),nil)
         assert(connected(r) and r.world.name==sessionWorld,"Connection changed during purchase; inspect inventory before re-arming.")
+        local resetOffsetMs
+        if offer.key=="growblox_calendar" and sentServerTime then
+            local sentElapsed=(sentServerTime+25200)%86400
+            resetOffsetMs=(sentElapsed>43200 and sentElapsed-86400 or sentElapsed)*1000
+        end
         api.lastTiming={key=offer.key,ms=nativeMs,observedMs=(os.clock()-observedAt)*1000,confirmed=false,
+            sentServerTime=sentServerTime,resetOffsetMs=resetOffsetMs,
             outcome=not callOK and "request error" or accepted==true and "accepted" or accepted==false and "refused" or "invalid reply"}
         log("BuyItem reply timing; key=" .. offer.key .. "; nativeMs=" .. tostring(nativeMs)
-            .. "; observedMs=" .. api.lastTiming.observedMs .. "; outcome=" .. api.lastTiming.outcome,true)
+            .. "; observedMs=" .. api.lastTiming.observedMs .. "; outcome=" .. api.lastTiming.outcome
+            .. "; sentServerTime=" .. tostring(sentServerTime) .. "; midnightOffsetMs=" .. tostring(resetOffsetMs),true)
         local recoveredCalendars
         if not callOK then
             local callIssue=tostring(accepted)
@@ -5172,7 +5192,16 @@ App.store = (function()
             log(api.lastError)
             if kind=="stop" then api.stop(api.lastError,true); return end
             if kind=="gems" then balance,balanceAt=nil,-math.huge end
-            nextAt=os.clock()+(kind=="stock" and (resetWindow and 0.5 or 5) or 2)
+            local delay=2
+            if kind=="stock" then
+                delay=5
+                if offer.key=="growblox_calendar" then
+                    local retryElapsed=(Workspace:GetServerTimeNow()+25200)%86400
+                    -- An old-stock refusal must not delay the next midnight attempt.
+                    delay=retryElapsed<300 and 0.5 or math.min(5,86400-retryElapsed)
+                end
+            end
+            nextAt=os.clock()+delay
             display(api.lastError .. "; still armed; will retry.")
             return
         end
@@ -6322,7 +6351,7 @@ settingsTab:Button({ Title = "Unload script", Callback = function() App:destroy(
                         local synced,issue=pcall(refreshInventory)
                         if not synced then paragraphSet(history,"Store inventory sync",tostring(issue)) end
                     end
-                    task.wait(api.enabled and 0.05 or 1)
+                    task.wait(api.pollDelay())
                 end
             end)
         end

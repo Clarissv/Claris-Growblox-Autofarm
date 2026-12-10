@@ -1,6 +1,8 @@
 # Claris Growblox Autofarm
 
-WindUI script for Growblox, intended to run through Delta. Version 0.1.50.
+WindUI script for Growblox, intended to run through Delta. Version 0.1.51.
+
+Version 0.1.51 caps a pre-midnight Calendar sold-out wait at the next server midnight and recomputes retry timing after the reply. The final two seconds use one check per scheduler frame, and UI rendering no longer precedes the native purchase call. Server rate-limit delays and pre-send purchase journals remain enforced. Saved timing records include the client-estimated server send time and its offset from the nearest GMT+7 midnight; this measures dispatch timing, not server queue position.
 
 Version 0.1.50 keeps Calendar purchase requests sequential and rapid, waits for actual stock data outside the GMT+7 reset window, and makes a first attempt during the five-minute replication grace. If a Calendar purchase reply is lost after the server has processed it, exact server inventory and gem changes can confirm delivery without sending a duplicate purchase. An unanswered request remains unconfirmed and is never resent blindly. Actual BuyItem replies now show their measured round-trip time in Auto Buy status and saved history. Run [store-latency-check.lua](store-latency-check.lua) after loading Autofarm for a console-free window with ten read-only GetGems samples, summary statistics, and a copy button. The probe spends no gems; GetGems timing measures a different request path from a real purchase. To measure BuyItem, buy one spray through the normal Auto Buy controls, then show the last BuyItem timing in the probe.
 

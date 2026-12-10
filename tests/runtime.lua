@@ -8154,6 +8154,104 @@ do
         assert(f.store.diagnostics():find("resetWindow=true",1,true))
     end)
 
+    test("Calendar polling uses a scheduler frame only in the final two seconds",function()
+        local f=storeFixture()
+        assert(f.store.pollDelay()==1)
+        f.store.arm(f.offer,1)
+        assert(f.store.pollDelay()==0.05)
+        local midnight=86400*21001-25200
+        f.serverTime=midnight-2-os.clock()
+        assert(f.store.pollDelay()==0)
+        f.serverTime=midnight-os.clock()
+        assert(f.store.pollDelay()==0.05)
+        f.store.offer={key="grow_spray",price=220}
+        f.serverTime=midnight-1-os.clock()
+        assert(f.store.pollDelay()==0.05)
+        f.store.stop("Off.")
+        assert(f.store.pollDelay()==1)
+    end)
+
+    test("A clock failure cannot throw out of the purchase worker poll delay",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        f.services.Workspace.GetServerTimeNow=function()error("clock read failed")end
+        assert(f.store.pollDelay()==0.05)
+        f.store.tick()
+        assert(not f.store.enabled and f.buys==0 and f.store.lastError:find("clock read failed",1,true))
+    end)
+
+    test("A pre-midnight sold-out refusal cannot carry five seconds into restock",function()
+        local f=storeFixture()
+        local midnight=86400*21001-25200
+        f.stock,f.serverTime=100,midnight-0.2
+        f.buy=function()
+            if f.buys==1 then return false,"Sold out" end
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.buys==1 and f.store.enabled)
+        task.wait(0.21);f.store.tick()
+        assert(f.buys==2 and f.store.bought==1 and not f.store.enabled)
+        assert(math.abs(f.store.lastTiming.resetOffsetMs-10)<0.01)
+        assert(f.gemChecks==1 and f.inventoryChecks==1)
+    end)
+
+    test("A server rate-limit cooldown remains enforced across midnight",function()
+        local f=storeFixture()
+        f.stock,f.serverTime=100,86400*21001-25200-0.2
+        f.buy=function()
+            if f.buys==1 then return false,"Too fast; please wait" end
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        task.wait(0.21);f.store.tick()
+        assert(f.buys==1 and f.store.enabled)
+        task.wait(1.8);f.store.tick()
+        assert(f.buys==2 and f.store.bought==1)
+    end)
+
+    test("A sold-out reply crossing midnight uses the current reset retry delay",function()
+        local f=storeFixture()
+        f.stock,f.serverTime=100,86400*21001-25200-0.2
+        f.buy=function()
+            if f.buys==1 then task.wait(0.3);return false,"Sold out" end
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.arm(f.offer,1);f.store.tick()
+        task.wait(0.51);f.store.tick()
+        assert(f.buys==2 and f.store.bought==1 and not f.store.enabled)
+    end)
+
+    test("The purchase journal is saved before dispatch without a pre-send UI callback",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1)
+        local buyingPainted=false
+        f.store.onStatus=function(text)
+            if text:find("Buying ",1,true) then buyingPainted=true;task.wait(1) end
+        end
+        f.buy=function()
+            assert(not buyingPainted,"UI work delayed the native purchase send")
+            local saved=f.encoded[f.files["ClarisGrowblox/accounts/1234/store-history.json"]]
+            assert(saved and saved.pending and saved.pending.key=="growblox_calendar")
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and not buyingPainted)
+    end)
+
+    test("Unchanged waiting text does not rebuild Store paragraphs on each poll",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,1)
+        local paints=0
+        f.store.onStatus=function()paints=paints+1 end
+        f.store.tick();f.store.tick();f.store.tick()
+        assert(paints==1 and f.buys==0 and f.store.enabled)
+    end)
+
     test("A sold-out rejection remains armed and retries to a confirmed purchase",function()
         local f=storeFixture()
         f.serverTime=86400*21001-25200
