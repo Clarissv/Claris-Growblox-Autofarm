@@ -1,6 +1,8 @@
 # Claris Growblox Autofarm
 
-WindUI script for Growblox, intended to run through Delta. Version 0.1.51.
+WindUI script for Growblox, intended to run through Delta. Version 0.1.52.
+
+Version 0.1.52 records validated purchases before updating the local backpack, so a broken display hook cannot stop the remaining quantity or turn success into an unknown purchase. Calendar replies without a refusal reason use the same exact server inventory/gem verification as lost replies; uncertain delivery stays saved and is not resent. Read-only Store requests have separate bounded tracking so a missing balance reply cannot hold the purchase barrier indefinitely, and unfinished reads are not duplicated. Turning Auto Buy Off during readiness now cancels arming. Readiness and backpack synchronization errors stay in history, UI failures cannot kill the Store worker, and loaded offers retain their base price when a temporary price override ends. Confirmation-save failures stop further purchases. The existing server-time midnight dispatch and sequential purchase timing are retained. These changes are covered by offline fault tests; a live Calendar restock remains unverified.
 
 Version 0.1.51 caps a pre-midnight Calendar sold-out wait at the next server midnight and recomputes retry timing after the reply. The final two seconds use one check per scheduler frame, and UI rendering no longer precedes the native purchase call. Server rate-limit delays and pre-send purchase journals remain enforced. Saved timing records include the client-estimated server send time and its offset from the nearest GMT+7 midnight; this measures dispatch timing, not server queue position.
 

@@ -8790,7 +8790,7 @@ do
         local native=f.server
         f.spawn=function(fn)task.defer(fn)end
         f.server=function(method,...)
-            assert(f.app.configuring and f.app.pending==1)
+            assert(f.app.configuring and f.app.pending==0)
             if method=="GetGems" then task.wait(0.02+(f.gemChecks+1)*0.001) end
             return native(method,...)
         end
@@ -8820,12 +8820,12 @@ do
         assert(f.gemChecks==1 and f.buys==0 and f.store.enabled and not f.app.configuring)
     end)
 
-    test("Latency timeout keeps its original request pending and releases configuration",function()
+    test("Latency timeout releases configuration without holding the mutation barrier",function()
         local f=storeFixture()
         local waiting
         f.spawn=function(fn)waiting=fn end
         rejects(function()f.store.measureLatency(10)end,"Request timed out")
-        assert(f.app.pending==1 and not f.app.configuring and #f.store.latencySamples==0 and f.buys==0)
+        assert(f.app.pending==0 and not f.app.configuring and #f.store.latencySamples==0 and f.buys==0)
         waiting()
         assert(f.app.pending==0 and f.gemChecks==1 and f.buys==0)
     end)
@@ -8840,6 +8840,246 @@ do
         end
         rejects(function()f.store.measureLatency(10)end,"World changed")
         assert(f.gemChecks==1 and f.buys==0 and not f.app.configuring and f.app.pending==0)
+    end)
+
+    test("Confirmed Calendar purchases continue when local backpack hooks throw",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,2)
+        f.inventory.add=function()error("backpack display broke")end
+        f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and f.store.enabled and not f.store.pending)
+        assert(f.store.inventoryDirty and f.store.lastTiming.confirmed)
+        assert(f.store.lastError:find("backpack display broke",1,true))
+        local saved=f.encoded[f.files["ClarisGrowblox/accounts/1234/store-history.json"]]
+        assert(not saved.pending and table.concat(saved.history,"\n"):find("count=1/2",1,true))
+        task.wait(0.06);f.store.tick()
+        assert(f.buys==2 and f.store.bought==2 and f.calendarCount==2 and f.gems==130000)
+        assert(not f.store.enabled and not f.store.pending and f.store.lastTiming.confirmed)
+    end)
+
+    test("Reasonless Calendar replies verify delivery before continuing the target",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            return false,nil
+        end
+        f.store.arm(f.offer,2);f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and f.store.enabled and not f.store.pending)
+        assert(f.store.lastTiming.confirmed and f.inventory:count(15822)==1)
+        task.wait(0.06);f.store.tick()
+        assert(f.buys==2 and f.store.bought==2 and not f.store.enabled and not f.store.pending)
+        assert(f.inventory:count(15822)==2 and f.gems==130000)
+    end)
+
+    test("Reasonless replies without exact delivery remain saved and are never blindly resent",function()
+        for _,mode in ipairs({"unchanged","gemsOnly","calendarOnly","emptyReason","nonstringReason"}) do
+            local f=storeFixture()
+            f.stock=100
+            f.buy=function()
+                if mode=="gemsOnly" then f.gems=f.gems-85000 end
+                if mode=="calendarOnly" then f.calendarCount=f.calendarCount+1 end
+                if mode=="emptyReason" then return false,"  " end
+                if mode=="nonstringReason" then return false,{} end
+                return false,nil
+            end
+            f.store.arm(f.offer,2);f.store.tick()
+            assert(f.buys==1 and f.store.bought==0 and not f.store.enabled and f.store.pending,mode)
+            assert(not f.store.lastTiming.confirmed and f.store.lastTiming.outcome=="unconfirmed reply",mode)
+            task.wait(30);f.store.tick()
+            assert(f.buys==1 and f.app.pending==0,mode)
+            local saved=f.encoded[f.files["ClarisGrowblox/accounts/1234/store-history.json"]]
+            assert(saved.pending and saved.pending.key=="growblox_calendar",mode)
+        end
+    end)
+
+    test("Off during either readiness read cancels arming without buying",function()
+        for _,cancelMethod in ipairs({"GetGems","GetInventory"}) do
+            local f=storeFixture()
+            local native=f.server
+            f.server=function(method,...)
+                if method==cancelMethod then f.store.stop("Off.") end
+                return native(method,...)
+            end
+            assert(f.store.arm(f.offer,2)==false)
+            assert(not f.store.enabled and not f.app.autoBuyEnabled and not f.app.configuring)
+            assert(f.store.status=="Off." and f.buys==0)
+            f.stock=100;f.store.tick();assert(f.buys==0)
+        end
+    end)
+
+    test("Temporary Store price overrides return to the original base price",function()
+        local f=storeFixture()
+        f.offer.price,f.offer.basePrice=90000,85000
+        local encoded=f.services.HttpService:JSONEncode({growblox_calendar=90000})
+        local override=true
+        f.services.ReplicatedStorage.GetAttribute=function(_,name)
+            if name=="StorePrices" then return override and encoded or nil end
+            return "session-registry"
+        end
+        f.store.arm(f.offer,1)
+        override,f.gems=false,85000
+        task.wait(31);f.store.tick()
+        f.stock=100;f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and f.store.price==85000 and f.gems==0)
+    end)
+
+    test("Manual Off remains Off after an explicit retryable refusal",function()
+        local f=storeFixture()
+        f.stock=100
+        f.buy=function()f.store.stop("Off.");return false,"Sold out"end
+        f.store.arm(f.offer,2);f.store.tick()
+        assert(f.buys==1 and not f.store.enabled and not f.store.pending)
+        assert(f.store.status:find("Off",1,true) and not f.store.status:find("still armed",1,true))
+        task.wait(1);f.store.tick();assert(f.buys==1)
+    end)
+
+    test("A lost warm balance read cannot block midnight or duplicate read requests",function()
+        local f=storeFixture()
+        f.store.arm(f.offer,2)
+        local waiting,requests=nil,0
+        f.spawn=function(fn)waiting=fn;requests=requests+1 end
+        task.wait(31);f.store.tick()
+        assert(waiting and requests==1 and f.app.pending==0 and f.store.enabled and f.buys==0)
+        task.wait(5.1);f.store.tick()
+        assert(requests==1 and f.app.pending==0 and f.store.enabled)
+        f.serverTime=86400*21001-25200-os.clock()
+        f.spawn=nil
+        task.wait(5.1);f.store.tick()
+        assert(f.buys==1 and f.store.bought==1 and f.store.enabled and not f.store.pending)
+        local known=f.store.calendars
+        waiting()
+        assert(f.app.pending==0 and f.store.calendars==known and f.store.bought==1)
+        task.wait(0.06);f.store.tick()
+        assert(f.buys==2 and f.store.bought==2 and not f.store.enabled)
+    end)
+
+    test("A missing postpurchase inventory reply releases setup and the mutation barrier",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,1);f.store.tick()
+        local waiting,requests=nil,0
+        f.spawn=function(fn)waiting=fn;requests=requests+1 end
+        rejects(f.store.syncInventory,"Request timed out")
+        assert(f.app.pending==0 and not f.app.configuring and f.store.bought==1 and f.buys==1)
+        rejects(f.store.syncInventory,"still awaiting")
+        assert(requests==1 and f.app.pending==0 and not f.app.configuring)
+        waiting();f.spawn=nil
+        f.store.arm(f.offer,1);f.store.tick()
+        assert(f.store.bought==1 and f.buys==2 and not f.store.pending)
+    end)
+
+    test("Confirmation persistence failure keeps success counted and prevents another purchase",function()
+        local f=storeFixture()
+        f.stock=100;f.store.arm(f.offer,2)
+        local nativeWrite=writefile
+        f.buy=function()
+            f.gems=f.gems-85000;f.calendarCount=f.calendarCount+1
+            writefile=function()error("confirmed journal save denied")end
+            return true,{items={{15822,1}},gems=f.gems}
+        end
+        f.store.tick()
+        writefile=nativeWrite
+        assert(f.buys==1 and f.store.bought==1 and not f.store.enabled and not f.store.pending)
+        assert(f.store.lastTiming.confirmed and f.store.lastError:find("could not be saved",1,true))
+        local saved=f.encoded[f.files["ClarisGrowblox/accounts/1234/store-history.json"]]
+        assert(saved.pending and saved.pending.key=="growblox_calendar")
+        task.wait(1);f.store.tick();assert(f.buys==1)
+    end)
+
+    test("Failed history loads cannot overwrite an unreadable or foreign purchase journal",function()
+        for _,mode in ipairs({"unreadable","foreignAccount"}) do
+            local f=storeFixture()
+            local path="ClarisGrowblox/accounts/1234/store-history.json"
+            local original=mode=="unreadable" and "invalid-json" or f.services.HttpService:JSONEncode({
+                version=1,userId=9999,history={},pending={key="growblox_calendar"}})
+            f.files[path]=original
+            rejects(function()f.store.arm(f.offer,1)end,"Invalid saved Store history")
+            f.store.stop("Could not arm Auto Buy: invalid history",true)
+            assert(f.files[path]==original and f.buys==0 and not f.store.enabled,mode)
+            assert(f.store.historyError:find("journal was preserved",1,true),mode)
+        end
+    end)
+
+    test("Actual Auto Buy UI retains an insufficient-gems arming error after the status refresh",function()
+        local f,app,controls,workers=actualUIFixture()
+        local buys=0
+        f.services.Workspace.GetAttribute=function()return 0 end
+        f.services.Workspace.GetServerTimeNow=function()return 86400*21001-25200-500 end
+        app.runtime.world.call=function(method)
+            if method=="GetGems" then return 84000 end
+            if method=="GetInventory" then return {slots={},capacity=54} end
+            buys=buys+1;error("Insufficient-gems readiness must never send a purchase")
+        end
+        f.spawn=function(fn,...)return fn(...)end
+        controls["Auto buy"]:Set(true)
+        assert(not app.store.enabled and not app.autoBuyEnabled and not controls["Auto buy"].Value)
+        assert(app.store.lastError and app.store.lastError:find("Not enough gems to arm",1,true))
+        local saved=f.encoded[f.files["ClarisGrowblox/accounts/1234/store-history.json"]]
+        assert(saved and saved.lastError==app.store.lastError)
+        assert(table.concat(saved.history,"\n"):find("Not enough gems to arm",1,true))
+        local co=coroutine.create(workers[2])
+        local nativeWait=task.wait
+        task.wait=function(seconds)nativeWait(seconds);coroutine.yield()end
+        local ok,issue=coroutine.resume(co)
+        task.wait=nativeWait
+        assert(ok,tostring(issue))
+        assert(controls["Store status"].Desc:find("Not enough gems to arm",1,true))
+        assert(controls["Last Store error"].Desc:find("Not enough gems to arm",1,true))
+        assert(#workers==2 and buys==0 and not app.configuring and app.pending==0)
+        app.alive=false
+    end)
+
+    test("Actual Store worker survives a backpack sync error and failed UI paint then buys after re-arming",function()
+        local f,app,controls,workers=actualUIFixture()
+        local gems,calendars,buys,inventoryReads=300000,0,0,0
+        local paragraph=controls["Last Store error"].ParagraphFrame
+        local setDesc=paragraph.SetDesc
+        f.services.Workspace.GetAttribute=function()return 100 end
+        f.services.Workspace.GetServerTimeNow=function()return 86400*21001-25200+os.clock()end
+        app.runtime.items[15822]={name="Growblox Calendar"}
+        app.runtime.world.call=function(method,key)
+            if method=="GetGems" then return gems end
+            if method=="GetInventory" then
+                inventoryReads=inventoryReads+1
+                if inventoryReads==2 then
+                    paragraph.SetDesc=function()error("postpurchase UI paint failed")end
+                    error("postpurchase backpack sync failed")
+                end
+                return {slots=calendars>0 and {{15822,calendars}} or {},capacity=54}
+            end
+            assert(method=="BuyItem" and key=="growblox_calendar")
+            buys=buys+1;calendars=calendars+1;gems=gems-85000
+            return true,{items={{15822,1}},gems=gems}
+        end
+        f.spawn=function(fn,...)
+            if app.configuring then return fn(...) end
+            workers[#workers+1]=fn
+        end
+        controls["Auto buy"]:Set(true)
+        assert(#workers==3 and app.store.enabled)
+        local co=coroutine.create(workers[3])
+        f.spawn=function(fn,...)return fn(...)end
+        local nativeWait=task.wait
+        local function runWorker()
+            task.wait=function(seconds)nativeWait(seconds);coroutine.yield()end
+            local ok,issue=coroutine.resume(co)
+            task.wait=nativeWait
+            assert(ok,tostring(issue))
+            assert(coroutine.status(co)=="suspended","Store worker died after an inventory/UI failure")
+        end
+        runWorker()
+        assert(buys==1 and calendars==1 and app.store.bought==1 and not app.store.pending)
+        assert(not app.store.enabled and app.pending==0 and not app.configuring)
+        assert(app.store.lastError:find("postpurchase backpack sync failed",1,true))
+        assert(app.store.lastUIError:find("postpurchase UI paint failed",1,true))
+        paragraph.SetDesc=setDesc
+        controls["Auto buy"]:Set(true)
+        assert(app.store.enabled and #workers==3,"Re-arm must reuse the surviving Store worker")
+        runWorker()
+        assert(buys==2 and calendars==2 and app.store.bought==1 and not app.store.pending)
+        assert(not app.store.enabled and not controls["Auto buy"].Value)
+        assert(controls["Store status"].Desc:find("Target reached: 1/1",1,true))
+        app.alive=false
     end)
 
     test("Store diagnostics UI shows and copies the saved error after re-arming",function()
